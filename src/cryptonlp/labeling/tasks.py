@@ -114,7 +114,8 @@ def _choices(name: str, options: tuple[Option, ...], *, multiple: bool, required
 
 def label_config() -> str:
     """The Label Studio labeling interface: the post text and the five tasks. Nothing else is
-    shown (no platform, author, time or model output), so the label rests on the text alone."""
+    shown (no platform, author or time), so the label rests on the text alone. First-pass tasks
+    may open with a model's suggestion selected (``suggest.py``, manual v1.1)."""
     parts = ["<View>", '  <Text name="text" value="$text"/>']
     for spec in TASKS:
         parts.append(f'  <Header value={quoteattr(spec.question)} size="5"/>')

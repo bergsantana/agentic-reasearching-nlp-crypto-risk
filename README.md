@@ -111,8 +111,8 @@ large-move probability (Brier and its decomposition). It never writes to the led
 
 ## Labeling (step 4)
 
-2,000 in-study posts labeled by hand for the five tasks in Label Studio (http://127.0.0.1:8080,
-profile `collect`), then 200 re-labeled blind at least 14 days later. The manual,
+1,000 in-study posts labeled by hand for the five tasks in Label Studio (http://127.0.0.1:8080,
+profile `collect`); the blind re-labeling was dropped on 9 Dec 2026 (manual v1.4). The manual,
 [src/cryptonlp/labeling/manual.md](src/cryptonlp/labeling/manual.md), defines the labels and the
 sampling plan. Register it in the ledger **before the first post is labeled**. Settings:
 `config/labeling.toml`. Tables: schema `labeling` (`db/init/006_labeling.sql`).
@@ -123,6 +123,7 @@ sampling plan. Register it in the ledger **before the first post is labeled**. S
 uv run cryptonlp ledger register-document src/cryptonlp/labeling/manual.md --key labeling-manual \
     --kind labeling_manual --title "Labeling manual" --version 1.0
 uv run cryptonlp labeling draw           # each day: 500 posts from yesterday (UTC) -> new project
+uv run cryptonlp labeling suggest 1      # model suggestions for a batch's unlabeled posts
 uv run cryptonlp labeling pull           # after each session (the scheduler also runs it hourly)
 uv run cryptonlp labeling status         # progress, posts per hour, invalid annotations
 uv run cryptonlp labeling relabel        # from 14 days after the first labels: 200 posts, blind
@@ -136,7 +137,22 @@ Each day is drawn in strata by platform and by candidate status (scam or promoti
 `item_id` and the text. Annotations stay editable until `freeze`, which writes them to
 `clean.labels` (`human:pass1`, `human:relabel`). Until then, `labeling.annotations` keeps every
 version. A deletion at the source removes the item, its annotations and its Label Studio task.
-`draw`, `relabel`, `push`, `status`, `agreement` and `freeze` take `--test`: the test database,
+**Suggestions (manual v1.1).** First-pass posts open in Label Studio with a model's answers
+already selected, and you correct them. The model is Phi-4 (4-bit, Compose service `suggester`,
+profile `suggest`, port 8003), which is none of the compared classifiers nor of their families.
+Its prompt is section 5 of the manual, and `suggest` refuses unless the manual on disk is the
+registered version 1.4. `draw` suggests right after pushing when the server is up; otherwise
+run `suggest <batch>` before labeling. With no re-labeling, `agreement` has nothing to report
+(it measured how far the suggestions pulled the labels). The server needs the GPU:
+
+```bash
+docker compose stop semif embed
+docker compose --profile suggest up -d suggester   # first start: a few minutes
+uv run cryptonlp labeling suggest <batch>
+docker compose stop suggester && docker compose --profile gpu up -d semif embed
+```
+
+`draw`, `relabel`, `push`, `suggest`, `status`, `agreement` and `freeze` take `--test`: the test database,
 with "TEST" in the Label Studio project titles.
 
 ## Classifier (step 6)
@@ -157,22 +173,39 @@ uv run cryptonlp classify run [--limit N]   # label in-study posts not labeled y
 uv run cryptonlp classify embed             # embed posts without a vector
 ```
 
-The bake-off (H4) scores SemIf, Wortega's OpenJev, CryptoBERT, FinBERT and VADER on the frozen
-labeled set. Tune the rubric on the calibration slice only, register H4, then score the test split:
+The bake-off scores SemIf, Wortega's OpenJev, Laya (Convai Innovations), AutoTrust's JEV-9B,
+CryptoBERT, FinBERT and VADER on the frozen labeled set, and a trained reference (TF-IDF and logistic regression on the
+author's labels, scored out of fold). Two hypotheses are confirmatory: **H1** (SemIf not inferior
+to CryptoBERT in sentiment macro F1), **H2** (Laya not inferior to SemIf) and **H3** (AutoTrust's
+JEV-9B not inferior to SemIf), all with the margin of `[h4]` and Holm's step-down over the three. Tune the rubric on the calibration slice only,
+register both, then score the test split:
 
 ```bash
+# once: Laya's package, pinned by version and wheel hash, outside the image (not in the app deps)
+docker compose run --rm --entrypoint sh hf-scorer -c 'printf "laya==0.5.13 --hash=sha256:<hash in [bakeoff.laya]>\n" > /tmp/r.txt && python3 -m pip install --no-deps --require-hashes --target /hf/pylibs -r /tmp/r.txt'
 uv run cryptonlp classify bakeoff export --split calibration   # -> data/bakeoff/<run ID>/
 uv run cryptonlp classify bakeoff semif <run ID>
 uv run cryptonlp classify bakeoff vader <run ID>
+uv run cryptonlp classify bakeoff tfidf <run ID>           # the trained reference (CPU)
+# AutoTrust's JEV-9B: Ollama 0.40 in a container (the host's is too old), GPU to itself
+docker compose --profile ollama up -d ollama && docker compose exec ollama ollama pull autotrust-jev:9b
+uv run cryptonlp classify bakeoff autotrust <run ID>       # refuses another build than the pinned one
+docker compose --profile ollama stop ollama   # about 3 h per 1,000 posts: the slowest after OpenJev
 docker compose --profile gpu stop           # the scorer needs the GPU and RAM to itself
-docker compose run --rm hf-scorer cryptobert data/bakeoff/<run ID>   # also finbert, openjev
+docker compose run --rm hf-scorer cryptobert data/bakeoff/<run ID>   # also finbert, openjev, laya
 uv run cryptonlp classify bakeoff evaluate <run ID>   # temperatures, metrics, report, MLflow
 # set [semif.temperatures] and decide [h4] (margin, fallback threshold, decided = true), commit
-uv run cryptonlp classify register-h4 --labeled-set data/labeling/labeled-set-<run ID>.parquet --yes
-uv run cryptonlp classify bakeoff export --split all   # refused until H4 is registered
+uv run cryptonlp classify register-hypotheses --labeled-set data/labeling/labeled-set-<run ID>.parquet --yes
+uv run cryptonlp classify bakeoff export --split all   # refused until H1, H2 and H3 are registered
 # ... score every model as above, then:
-uv run cryptonlp classify bakeoff evaluate <run ID> --register   # H4 test, fallback, MLflow registry
+uv run cryptonlp classify bakeoff evaluate <run ID> --register   # H1 to H3, Holm, fallback, MLflow
 ```
+
+`register-hypotheses` (alias `register-h4`) refuses uncommitted code: the package cites the commit.
+
+Every scorer samples the card with `nvidia-smi` (every 0.5 s, loading excluded) and writes the peak
+memory and the energy, gross and above the idle power, to its `-meta.json`; the report shows them per
+1,000 posts. It is the whole card, so run nothing else on the GPU while a model is scored.
 
 Docker on this machine shares one 6 GB RAM cap across containers: never run `hf-scorer` while the
 `gpu` profile is up (the scorer refuses if the GPU or RAM is too full).

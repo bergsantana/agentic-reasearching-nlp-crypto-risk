@@ -17,7 +17,7 @@ from cryptonlp.settings import Settings
 
 
 class SampleSection(Record):
-    target: int = Field(default=2000, gt=0)
+    target: int = Field(default=1000, gt=0)
     batch_size: int = Field(default=500, gt=0)
     settle_minutes: int = Field(default=60, ge=0)
     sources: tuple[Source, ...] = (Source.BLUESKY, Source.MASTODON)
@@ -41,7 +41,7 @@ class EnrichSection(Record):
 
 
 class RelabelSection(Record):
-    size: int = Field(default=200, gt=0)
+    size: int = Field(default=100, gt=0)
     min_gap_days: int = Field(default=14, ge=0)
 
     @property
@@ -50,7 +50,25 @@ class RelabelSection(Record):
 
 
 class SplitSection(Record):
-    calibration: int = Field(default=500, gt=0)
+    calibration: int = Field(default=300, gt=0)
+
+
+class SuggestSection(Record):
+    """Model suggestions shown in Label Studio (first pass only)."""
+
+    enabled: bool = False
+    # The manual version that introduced suggestions: it must be the one registered last.
+    manual_version: str = "1.1"
+    url: str = "http://127.0.0.1:8003"
+    model: str = "RedHatAI/phi-4-quantized.w4a16"
+    revision: str = "e05cd2e17a849b824c85d6acdec3f62be9cd24c1"
+    max_tokens: int = Field(default=200, gt=0)
+    concurrency: int = Field(default=16, gt=0)
+    timeout_seconds: float = Field(default=120, gt=0)
+
+    @property
+    def served_name(self) -> str:
+        return f"{self.model}@{self.revision}"
 
 
 class StudioSection(Record):
@@ -62,6 +80,7 @@ class LabelingConfig(Record):
     enrich: EnrichSection = EnrichSection()
     relabel: RelabelSection = RelabelSection()
     split: SplitSection = SplitSection()
+    suggest: SuggestSection = SuggestSection()
     studio: StudioSection = StudioSection()
 
     @model_validator(mode="after")
@@ -74,8 +93,12 @@ class LabelingConfig(Record):
 
     @property
     def sha256(self) -> str:
-        """Hash of the settings as loaded (the studio URL left out: it is not the method)."""
-        method = self.model_dump(mode="json", exclude={"studio"})
+        """Hash of the settings as loaded. Where the servers are, and how hard the suggester is
+        driven, are left out: they are not the method."""
+        method = self.model_dump(
+            mode="json",
+            exclude={"studio": True, "suggest": {"url", "concurrency", "timeout_seconds"}},
+        )
         canonical = json.dumps(method, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 

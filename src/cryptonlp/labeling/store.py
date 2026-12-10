@@ -209,7 +209,14 @@ def status(conn: psycopg.Connection, config: LabelingConfig, now: datetime) -> d
         dict(zip(cols, r, strict=True))
         for r in conn.execute("SELECT * FROM monitoring.labeling_progress ORDER BY batch_id")
     ]
+    suggested: dict[int, int] = dict(
+        conn.execute(
+            "SELECT i.batch_id, count(*) FROM labeling.suggestions s JOIN labeling.items i "
+            "USING (item_id) WHERE s.pushed_at IS NOT NULL GROUP BY 1"
+        ).fetchall()
+    )
     for b in batches:
+        b["suggested"] = suggested.get(b["batch_id"], 0)
         b["day"] = b["day"].isoformat() if b["day"] else None
         secs = b.pop("seconds_labeling") or 0.0
         b["hours_labeling"] = round(secs / 3600, 2)
@@ -249,10 +256,12 @@ def _current(conn: psycopg.Connection, pass_: str) -> list[tuple[Any, ...]]:
     return conn.execute(
         """
         SELECT i.item_id, i.source, i.uri, i.batch_id, i.stratum, r.received_at,
-               c.labels, c.problem, c.error, c.cancelled, c.uncertain, c.updated_at, c.lead_time
+               c.labels, c.problem, c.error, c.cancelled, c.uncertain, c.updated_at, c.lead_time,
+               s.model_version
         FROM labeling.items i
         JOIN raw.posts r USING (source, uri)
         LEFT JOIN labeling.current c USING (item_id)
+        LEFT JOIN labeling.suggestions s ON s.item_id = i.item_id AND s.pushed_at IS NOT NULL
         WHERE i.pass = %s
         ORDER BY r.received_at, i.source, i.uri
         """,
@@ -262,7 +271,7 @@ def _current(conn: psycopg.Connection, pass_: str) -> list[tuple[Any, ...]]:
 
 def _labels_for(rows: Sequence[tuple[Any, ...]], pass_: str, run_id: str) -> list[Label]:
     labels = []
-    for _item, _source, uri, _b, _s, _r, values, *_rest, updated_at, _lt in rows:
+    for _item, _source, uri, _b, _s, _r, values, *_rest, updated_at, _lt, _sv in rows:
         for task in Task:
             labels.append(
                 Label(
@@ -374,6 +383,8 @@ def freeze(
             "uncertain": [bool(r[10]) for r in usable],
             "labeled_at": [r[11] for r in usable],
             "text_sha256": [text_sha.get(r[2]) for r in usable],
+            # The model suggestion the annotator started from (manual v1.1), if any.
+            "suggested_by": [r[13] for r in usable],
             **{t.value: [list(r[6][t.value]) for r in usable] for t in Task},
         }
     )

@@ -14,7 +14,10 @@ One run directory (``data/bakeoff/<run ID>/``) holds everything:
    per platform, unweighted and re-weighted by the strata, H4's non-inferiority test,
    SemIf's reproducibility, latency, and the fallback decision per task.
 
-SemIf, OpenJev: all four tasks. CryptoBERT, FinBERT, VADER: sentiment only.
+SemIf, OpenJev, Laya and the trained reference (TF-IDF): all four tasks. CryptoBERT, FinBERT,
+VADER: sentiment only. The hypotheses: H1 (SemIf not inferior to CryptoBERT in sentiment) and H2
+(Laya not inferior to SemIf in sentiment) and H3 (AutoTrust's JEV-9B not inferior to SemIf in
+sentiment), all with the margin of ``[h4]``, Holm over the three.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from cryptonlp.classify import metrics as m
 from cryptonlp.classify.base import PostText
 from cryptonlp.classify.config import NO, TOPIC_OTHER, YES, ClassifyConfig, canonical_json
 from cryptonlp.classify.errors import ClassifyError
+from cryptonlp.classify.gpumeter import GpuMeter
 from cryptonlp.classify.semif import SemIfClassifier
 from cryptonlp.labeling.tasks import SPECS
 from cryptonlp.schemas.labels import Task
@@ -49,9 +53,16 @@ PLATFORMS = ("all", "bluesky", "mastodon")
 SINGLE_TASKS = (Task.SENTIMENT, Task.SCAM, Task.EVENT)
 EVAL_TASKS = (Task.SENTIMENT, Task.TOPIC, Task.SCAM, Task.EVENT)
 SENTIMENT_ONLY = ("cryptobert", "finbert", "vader")
-ALL_TASKS = ("semif", "openjev")
+ALL_TASKS = ("semif", "openjev", "laya", "autotrust", "tfidf")
 MODELS = (*ALL_TASKS, *SENTIMENT_ONLY)
-H4_PACKAGE = "H4.bakeoff"
+# The trained reference is descriptive: it never replaces SemIf in the fallback rule.
+REFERENCE_ONLY = ("tfidf",)
+H1_PACKAGE = "H1.bakeoff"
+H2_PACKAGE = "H2.bakeoff"
+H3_PACKAGE = "H3.bakeoff"
+PACKAGES = (H1_PACKAGE, H2_PACKAGE, H3_PACKAGE)
+# Probabilities of Laya are rounded to four decimals; a zero stands for anything under half a step.
+PROB_FLOOR = 5e-5
 
 
 class BakeoffError(ClassifyError):
@@ -153,18 +164,29 @@ def load_items(conn: psycopg.Connection, splits: Sequence[str]) -> list[Item]:
 
 
 def h4_registration(conn: psycopg.Connection, config: ClassifyConfig) -> dict[str, Any] | None:
-    """The newest H4 bake-off package in the ledger, if it registers this exact SemIf spec."""
-    row = conn.execute(
-        "SELECT seq, hash, prompt_sha256, config, recorded_at FROM ledger.experiment_packages "
-        "WHERE package_key LIKE %s ORDER BY seq DESC LIMIT 1",
-        (H4_PACKAGE + "%",),
-    ).fetchone()
-    if row is None:
-        return None
-    seq, digest, prompt, cfg, recorded = row
-    if prompt != config.prompt_sha256 or cfg.get("semif_spec") != config.semif_spec:
-        return None
-    return {"seq": seq, "hash": digest, "recorded_at": recorded.isoformat()}
+    """The newest H1, H2 and H3 bake-off packages in the ledger, if all register this exact SemIf,
+    Laya and AutoTrust spec. ``seq`` is H1's package; H2's and H3's are under ``h2`` and ``h3``."""
+    found: list[dict[str, Any]] = []
+    for key in PACKAGES:
+        row = conn.execute(
+            "SELECT seq, hash, prompt_sha256, config, recorded_at FROM ledger.experiment_packages "
+            "WHERE package_key LIKE %s ORDER BY seq DESC LIMIT 1",
+            (key + "%",),
+        ).fetchone()
+        if row is None:
+            return None
+        seq, digest, prompt, cfg, recorded = row
+        laya = (cfg.get("baselines") or {}).get("laya")
+        if (
+            prompt != config.prompt_sha256
+            or cfg.get("semif_spec") != config.semif_spec
+            or laya != config.bakeoff.laya.model_dump(mode="json")
+            or (cfg.get("baselines") or {}).get("autotrust")
+            != config.bakeoff.autotrust.model_dump(mode="json")
+        ):
+            return None
+        found.append({"seq": seq, "hash": digest, "recorded_at": recorded.isoformat()})
+    return {**found[0], "h2": found[1], "h3": found[2]}
 
 
 def export(
@@ -182,8 +204,9 @@ def export(
         registration = h4_registration(conn, config)
         if registration is None:
             raise BakeoffError(
-                "the test split is scored only after H4 is registered with this exact rubric, "
-                "prompt, revision and temperatures (`cryptonlp classify register-h4`)"
+                "the test split is scored only after H1, H2 and H3 are registered with this exact "
+                "rubric, prompt, revision, temperatures, Laya and AutoTrust spec "
+                "(`cryptonlp classify register-hypotheses`)"
             )
     items = load_items(conn, splits)
     out.mkdir(parents=True, exist_ok=False)
@@ -274,9 +297,11 @@ def score_semif(run: Path, classifier: SemIfClassifier, *, repeat: int) -> dict[
             for d, s in by_decision.items()
         ]
 
-    started = time.perf_counter()
-    scored = classifier.score_posts(posts)
-    seconds = time.perf_counter() - started
+    with GpuMeter() as meter:
+        started = time.perf_counter()
+        scored = classifier.score_posts(posts)
+        seconds = time.perf_counter() - started
+    gpu = meter.summary(len(posts))
     _write_jsonl(run / "semif.jsonl", rows(scored))
 
     target = "test" if "test" in manifest["splits"] else "calibration"
@@ -296,6 +321,7 @@ def score_semif(run: Path, classifier: SemIfClassifier, *, repeat: int) -> dict[
         "repeat_posts": len(again),
         "repeat_seconds": repeat_seconds,
         "concurrency": classifier.client.concurrency,
+        "gpu": gpu,
     }
     (run / "semif-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return meta
@@ -317,6 +343,208 @@ def score_vader(run: Path) -> dict[str, Any]:
     _write_jsonl(run / "vader.jsonl", out)
     meta = {"model": "vader", "posts": len(inputs), "score_seconds": seconds}
     (run / "vader-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    return meta
+
+
+def autotrust_questions(config: ClassifyConfig) -> dict[str, dict[str, Any]]:
+    """The rubric as a Jev-format request: every decision a ``choice`` question whose options
+    are keyed A, B, ... (neutral, as for Laya) with the rubric's question and descriptions."""
+    from cryptonlp.classify.prompt import LETTERS
+
+    return {
+        d.id: {
+            "type": "choice",
+            "instructions": d.question,
+            "criteria": {LETTERS[i]: o.description for i, o in enumerate(d.prompt_options())},
+        }
+        for d in config.rubric.decisions
+    }
+
+
+def score_autotrust(
+    run: Path, config: ClassifyConfig, *, client: Any = None, url: str | None = None
+) -> dict[str, Any]:
+    """AutoTrust's JEV-9B on every post: one /v1/systemone request with the nine decisions, the
+    probability of every option. The server's model manifest must be the pinned one."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    cfg = config.bakeoff.autotrust
+    questions = autotrust_questions(config)
+    decisions = list(config.rubric.decisions)
+    own = client is None
+    client = client or httpx.Client(base_url=url or cfg.url, timeout=cfg.timeout_seconds)
+    try:
+        tags = client.get("/api/tags").json().get("models", [])
+        served = {m_["name"]: m_.get("digest", "") for m_ in tags}
+        digest = served.get(cfg.model)
+        if digest is None:
+            raise BakeoffError(
+                f"{cfg.model} is not on the server: `docker compose exec ollama ollama pull "
+                f"{cfg.model}`"
+            )
+        if digest != cfg.manifest_sha256:
+            raise BakeoffError(
+                f"the server has {cfg.model} with manifest {digest[:12]}, the config pins "
+                f"{cfg.manifest_sha256[:12]}: do not score with another build"
+            )
+        version = client.get("/api/version").json().get("version")
+
+        def ask(text: str) -> dict[str, Any]:
+            last: Exception | None = None
+            for _ in range(3):
+                try:
+                    r = client.post(
+                        "/v1/systemone",
+                        json={"model": cfg.model, "state": text, "questions": questions},
+                    )
+                    r.raise_for_status()
+                    answers: dict[str, Any] = r.json()["answers"]
+                    return answers
+                except (httpx.HTTPError, KeyError, ValueError) as exc:
+                    last = exc
+            raise BakeoffError(f"the server kept failing: {last}")
+
+        inputs = _inputs(run)
+        ask(inputs[0]["text"])  # the first request loads the model; it is not timed
+        with GpuMeter() as meter:
+            started = time.perf_counter()
+            with ThreadPoolExecutor(cfg.concurrency) as pool:
+                answered = list(pool.map(lambda r: ask(r["text"]), inputs))
+            seconds = time.perf_counter() - started
+    finally:
+        if own:
+            client.close()
+
+    from cryptonlp.classify.prompt import LETTERS
+
+    rows = []
+    for r, answers in zip(inputs, answered, strict=True):
+        for d in decisions:
+            opts = d.prompt_options()
+            got = answers[d.id]["probabilities"]
+            rows.append(
+                {
+                    "item_id": r["item_id"],
+                    "decision": d.id,
+                    "option_ids": [o.id for o in opts],
+                    "probabilities": [float(got[LETTERS[i]]) for i in range(len(opts))],
+                }
+            )
+    _write_jsonl(run / "autotrust.jsonl", rows)
+    meta = {
+        "model": "autotrust",
+        "ollama_model": cfg.model,
+        "manifest_sha256": digest,
+        "source": f"{cfg.source_repo}@{cfg.source_revision}",
+        "ollama_image": cfg.ollama_image,
+        "ollama_version": version,
+        "posts": len(inputs),
+        "decisions": len(rows),
+        "score_seconds": seconds,
+        "concurrency": cfg.concurrency,
+        "gpu": meter.summary(len(inputs)),
+    }
+    (run / "autotrust-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    return meta
+
+
+def score_tfidf(run: Path, config: ClassifyConfig) -> dict[str, Any]:
+    """The trained reference: TF-IDF and logistic regression on the author's labels, one model
+    per task (per topic for topics), every post scored out of fold. The folds are fixed by the
+    seed in ``[bakeoff.tfidf]`` before any score exists; rows have the shape of a decision's
+    probabilities, so the evaluation treats the reference like any model."""
+    import warnings
+
+    import sklearn
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import StratifiedKFold
+
+    cfg = config.bakeoff.tfidf
+    items = read_items(run)
+    text = {int(r["item_id"]): r["text"] for r in _inputs(run)}
+    ids = [int(i["item_id"]) for i in items]
+    texts = [text[i] for i in ids]
+    n = len(ids)
+    tops = topics(config)
+    y_sent = single_truth(items, Task.SENTIMENT)
+    started = time.perf_counter()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # rare classes have fewer members than folds
+        folds = list(
+            StratifiedKFold(cfg.folds, shuffle=True, random_state=cfg.seed).split(texts, y_sent)
+        )
+
+    # Targets: one array of class indices per single-label task, one 0/1 column per topic.
+    single = {t: single_truth(items, t) for t in SINGLE_TASKS}
+    topic_y = topic_truth(items, tops)[:, : len(tops)].astype(np.int64)
+    probs: dict[Task, np.ndarray] = {t: np.zeros((n, len(classes(t)))) for t in SINGLE_TASKS}
+    topic_p = np.zeros((n, len(tops)))
+
+    def fit_predict(x_tr: Any, y_tr: np.ndarray, x_te: Any, k: int) -> np.ndarray:
+        model = LogisticRegression(C=cfg.c, max_iter=2000)
+        out = np.full((x_te.shape[0], k), 1e-6)
+        if len(set(y_tr.tolist())) < 2:  # a fold that saw one class: its share, nothing learned
+            out[:, int(y_tr[0])] = 1.0
+        else:
+            model.fit(x_tr, y_tr)
+            out[:, model.classes_.astype(int)] = model.predict_proba(x_te)
+        return out / out.sum(axis=1, keepdims=True)
+
+    for train, test in folds:
+        vec = TfidfVectorizer(
+            lowercase=True,
+            ngram_range=(1, cfg.ngram_max),
+            min_df=cfg.min_df,
+            max_features=cfg.max_features,
+            sublinear_tf=True,
+        )
+        x_tr = vec.fit_transform([texts[i] for i in train])
+        x_te = vec.transform([texts[i] for i in test])
+        for task in SINGLE_TASKS:
+            probs[task][test] = fit_predict(x_tr, single[task][train], x_te, len(classes(task)))
+        for j in range(len(tops)):
+            topic_p[test, j] = fit_predict(x_tr, topic_y[train, j], x_te, 2)[:, 1]
+    seconds = time.perf_counter() - started
+
+    rows = []
+    for pos, item in enumerate(ids):
+        for task in SINGLE_TASKS:
+            (d,) = config.rubric.for_task(task)
+            by_class = dict(zip(classes(task), probs[task][pos], strict=True))
+            opts = [o.id for o in d.prompt_options()]
+            rows.append(
+                {
+                    "item_id": item,
+                    "decision": d.id,
+                    "option_ids": opts,
+                    "probabilities": [float(by_class[o]) for o in opts],
+                }
+            )
+        for j, d in enumerate(config.rubric.for_task(Task.TOPIC)):
+            by_option = {NO: 1 - float(topic_p[pos, j]), YES: float(topic_p[pos, j])}
+            opts = [o.id for o in d.prompt_options()]
+            rows.append(
+                {
+                    "item_id": item,
+                    "decision": d.id,
+                    "option_ids": opts,
+                    "probabilities": [by_option[o] for o in opts],
+                }
+            )
+    _write_jsonl(run / "tfidf.jsonl", rows)
+    meta = {
+        "model": "tfidf",
+        "posts": n,
+        "score_seconds": seconds,
+        "folds": cfg.folds,
+        "seed": cfg.seed,
+        "sklearn": sklearn.__version__,
+        "params": cfg.model_dump(mode="json"),
+    }
+    (run / "tfidf-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return meta
 
 
@@ -345,9 +573,10 @@ def _by_item(rows: list[dict[str, Any]]) -> dict[int, dict[str, dict[str, Any]]]
 
 
 def decision_scores(
-    config: ClassifyConfig, item_ids: Sequence[int], rows: list[dict[str, Any]], *, log_p: bool
+    config: ClassifyConfig, item_ids: Sequence[int], rows: list[dict[str, Any]], *, kind: str
 ) -> dict[Task, Scores]:
-    """SemIf (logits) or OpenJev (entailment, normalized over the options, then logs) per task."""
+    """Per task: SemIf's logits, OpenJev's entailment (normalized over the options, then logs), or
+    probabilities (Laya, the trained reference; then logs, floored)."""
     by = _by_item(rows)
     out: dict[Task, Scores] = {}
     for task in SINGLE_TASKS:
@@ -356,7 +585,7 @@ def decision_scores(
         mat = np.empty((len(item_ids), len(order)))
         for i, item in enumerate(item_ids):
             r = by[item][d.id]
-            vals = dict(zip(r["option_ids"], _scores(r, log_p), strict=True))
+            vals = dict(zip(r["option_ids"], _scores(r, kind), strict=True))
             mat[i] = [vals[c] for c in order]
         out[task] = Scores(mat)
     tops = config.rubric.for_task(Task.TOPIC)
@@ -364,15 +593,17 @@ def decision_scores(
     for i, item in enumerate(item_ids):
         for j, d in enumerate(tops):
             r = by[item][d.id]
-            vals = dict(zip(r["option_ids"], _scores(r, log_p), strict=True))
+            vals = dict(zip(r["option_ids"], _scores(r, kind), strict=True))
             mat[i, j] = [vals[NO], vals[YES]]
     out[Task.TOPIC] = Scores(mat)
     return out
 
 
-def _scores(row: dict[str, Any], log_p: bool) -> list[float]:
-    if not log_p:
+def _scores(row: dict[str, Any], kind: str) -> list[float]:
+    if kind == "logits":
         return [float(x) for x in row["logits"]]
+    if kind == "probabilities":
+        return [math.log(max(float(x), PROB_FLOOR)) for x in row["probabilities"]]
     ent = np.asarray(row["entailment"], dtype=np.float64)
     p = ent / max(float(ent.sum()), 1e-9)  # openjev_decide.py's normalization
     return [math.log(max(float(x), 1e-12)) for x in p]
@@ -407,12 +638,17 @@ def load_scores(run: Path, config: ClassifyConfig, item_ids: Sequence[int]) -> d
     present = {name for name in MODELS if (run / f"{name}.jsonl").exists()}
     if "semif" in present:
         out["semif"] = decision_scores(
-            config, item_ids, _read_jsonl(run / "semif.jsonl"), log_p=False
+            config, item_ids, _read_jsonl(run / "semif.jsonl"), kind="logits"
         )
     if "openjev" in present:
         out["openjev"] = decision_scores(
-            config, item_ids, _read_jsonl(run / "openjev.jsonl"), log_p=True
+            config, item_ids, _read_jsonl(run / "openjev.jsonl"), kind="entailment"
         )
+    for name in ("laya", "autotrust", "tfidf"):
+        if name in present:
+            out[name] = decision_scores(
+                config, item_ids, _read_jsonl(run / f"{name}.jsonl"), kind="probabilities"
+            )
     for name in ("cryptobert", "finbert"):
         if name in present:
             mapping = getattr(config.bakeoff, name).labels
@@ -472,6 +708,9 @@ class Evaluation:
     metrics: list[dict[str, Any]] = field(default_factory=list)
     per_class: list[dict[str, Any]] = field(default_factory=list)
     h4: dict[str, Any] | None = None
+    h2: dict[str, Any] | None = None
+    h3: dict[str, Any] | None = None
+    holm: dict[str, Any] | None = None
     reproducibility: dict[str, Any] | None = None
     latency: dict[str, Any] = field(default_factory=dict)
     fallback: dict[str, Any] = field(default_factory=dict)
@@ -558,6 +797,12 @@ def evaluate(run: Path, config: ClassifyConfig, *, eval_run_id: str) -> Evaluati
                         ev.per_class.append({**key, "class": cls, **asdict(cs)})
     if target == "test" and {"semif", "cryptobert"} <= set(scores):
         ev.h4 = h4_test(config, items, scores, rows_target)
+    if target == "test" and {"semif", "laya"} <= set(scores):
+        ev.h2 = h2_test(config, items, scores, rows_target)
+    if target == "test" and {"semif", "autotrust"} <= set(scores):
+        ev.h3 = h3_test(config, items, scores, rows_target)
+    if ev.h4 and ev.h2 and ev.h3:
+        ev.holm = holm_step_down(config, {"H1": ev.h4, "H2": ev.h2, "H3": ev.h3})
     ev.reproducibility = reproducibility(run, config, item_ids)
     ev.latency = latency(run)
     ev.fallback = fallback(config, ev, scores, items, rows_target, tops)
@@ -570,11 +815,43 @@ def h4_test(
     scores: dict[str, Any],
     rows: np.ndarray,
 ) -> dict[str, Any]:
-    """SemIf vs CryptoBERT, sentiment macro F1 on the test posts (both platforms, unweighted)."""
+    """H1: SemIf vs CryptoBERT, sentiment macro F1 on the test posts (both platforms,
+    unweighted). Named h4 in the code, as it was first designed."""
+    return _noninferiority(config, items, scores, rows, "semif", "cryptobert")
+
+
+def h2_test(
+    config: ClassifyConfig,
+    items: Sequence[dict[str, Any]],
+    scores: dict[str, Any],
+    rows: np.ndarray,
+) -> dict[str, Any]:
+    """H2: Laya vs SemIf, same estimand, same test, same margin."""
+    return _noninferiority(config, items, scores, rows, "laya", "semif")
+
+
+def h3_test(
+    config: ClassifyConfig,
+    items: Sequence[dict[str, Any]],
+    scores: dict[str, Any],
+    rows: np.ndarray,
+) -> dict[str, Any]:
+    """H3: AutoTrust's JEV-9B vs SemIf, same estimand, same test, same margin."""
+    return _noninferiority(config, items, scores, rows, "autotrust", "semif")
+
+
+def _noninferiority(
+    config: ClassifyConfig,
+    items: Sequence[dict[str, Any]],
+    scores: dict[str, Any],
+    rows: np.ndarray,
+    a_name: str,
+    b_name: str,
+) -> dict[str, Any]:
     sub = [items[i] for i in rows]
     y = single_truth(sub, Task.SENTIMENT)
-    a = scores["semif"][Task.SENTIMENT].logits[rows].argmax(axis=1)
-    b = scores["cryptobert"][Task.SENTIMENT].logits[rows].argmax(axis=1)
+    a = scores[a_name][Task.SENTIMENT].logits[rows].argmax(axis=1)
+    b = scores[b_name][Task.SENTIMENT].logits[rows].argmax(axis=1)
     h = config.h4
     res = m.noninferiority_bootstrap(
         y,
@@ -586,7 +863,27 @@ def h4_test(
         replicates=h.bootstrap,
         seed=h.seed,
     )
-    return {**asdict(res), "decided": h.decided}
+    return {**asdict(res), "a": a_name, "b": b_name, "decided": h.decided}
+
+
+def holm_step_down(config: ClassifyConfig, tests: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Holm's step-down over the confirmatory hypotheses at the family level ``alpha``: sorted by
+    p-value, the k-th smallest is compared with alpha / (m - k + 1), and the procedure stops at
+    the first one that fails. A hypothesis holds when it is rejected this way (its
+    non-inferiority supported)."""
+    alpha = config.h4.alpha
+    m_tests = len(tests)
+    ordered = sorted(tests.items(), key=lambda kv: kv[1]["p_value"])
+    out: dict[str, Any] = {
+        "alpha": alpha,
+        "method": f"Holm (1979), {m_tests} hypotheses",
+    }
+    still = True
+    for step, (key, h) in enumerate(ordered):
+        threshold = alpha / (m_tests - step)
+        still = still and h["p_value"] < threshold
+        out[key] = {"p_value": h["p_value"], "threshold": threshold, "holds": still}
+    return out
 
 
 def reproducibility(run: Path, config: ClassifyConfig, item_ids: Sequence[int]) -> dict[str, Any]:
@@ -606,8 +903,8 @@ def reproducibility(run: Path, config: ClassifyConfig, item_ids: Sequence[int]) 
             total += 1
             same_decision += int(np.argmax(r1["logits"]) == np.argmax(r2["logits"]))
             max_diff = max(max_diff, float(np.max(np.abs(np.subtract(r1["logits"], r2["logits"])))))
-    s1 = decision_scores(config, ids, [r for i in ids for r in first[i].values()], log_p=False)
-    s2 = decision_scores(config, ids, [r for i in ids for r in again[i].values()], log_p=False)
+    s1 = decision_scores(config, ids, [r for i in ids for r in first[i].values()], kind="logits")
+    s2 = decision_scores(config, ids, [r for i in ids for r in again[i].values()], kind="logits")
     per_task = {}
     for task in EVAL_TASKS:
         if task is Task.TOPIC:
@@ -651,6 +948,20 @@ def latency(run: Path) -> dict[str, Any]:
                     "seconds": secs,
                     "seconds_per_1000_posts": 1000 * secs / meta["posts"],
                 }
+                gpu = meta.get("gpu")
+                if gpu:
+                    out[name]["gpu"] = {
+                        k: gpu[k]
+                        for k in (
+                            "energy_wh_net_per_1000_posts",
+                            "energy_wh_gross_per_1000_posts",
+                            "idle_power_w",
+                            "mean_power_w",
+                            "peak_power_w",
+                            "idle_memory_mib",
+                            "peak_memory_mib",
+                        )
+                    }
     return out
 
 
@@ -749,7 +1060,7 @@ def fallback(
         f_semif = macro_f1_of(task, truth, pred_semif)
         others: dict[str, dict[str, float | bool]] = {}
         for name, by_task in sorted(scores.items()):
-            if name == "semif" or task not in by_task:
+            if name == "semif" or name in REFERENCE_ONLY or task not in by_task:
                 continue
             _, pred = predictions(task, by_task[task], items, rows, tops)
             res = m.superiority_bootstrap(
@@ -853,18 +1164,37 @@ def markdown(ev: Evaluation) -> str:
                 f"{pair('balanced_accuracy')} | {pair('brier')} | {pair('ece')} | "
                 f"{r['temperature']:.2f} |"
             )
-    if ev.h4:
-        h = ev.h4
+    for key, h, a_label, b_label in (
+        ("H1", ev.h4, "SemIf", "CryptoBERT"),
+        ("H2", ev.h2, "Laya", "SemIf"),
+        ("H3", ev.h3, "AutoTrust JEV-9B", "SemIf"),
+    ):
+        if not h:
+            continue
         lines += [
             "",
-            "## H4",
+            f"## {key}",
             "",
-            f"SemIf {h['f1_a']:.3f} vs CryptoBERT {h['f1_b']:.3f}: difference {h['estimate']:.3f}, "
+            f"{a_label} {h['f1_a']:.3f} vs {b_label} {h['f1_b']:.3f}: "
+            f"difference {h['estimate']:.3f}, "
             f"one-sided {1 - h['alpha']:.0%} lower bound {h['lower']:.3f} against -margin "
             f"{-h['margin']:.3f}; p = {h['p_value']:.4f} ({h['replicates']} paired bootstrap "
             f"replicates, seed {h['seed']}, n = {h['n']}). "
             f"{'Supported' if h['supported'] else 'Not supported'}."
             + ("" if h["decided"] else " **The margin is still a proposal (h4.decided = false).**"),
+        ]
+    if ev.holm:
+        lines += [
+            "",
+            "## Holm over H1, H2 and H3",
+            "",
+            f"Family level alpha = {ev.holm['alpha']}: "
+            + "; ".join(
+                f"{k}: p = {ev.holm[k]['p_value']:.4f} against {ev.holm[k]['threshold']:.4f}, "
+                f"{'holds' if ev.holm[k]['holds'] else 'does not hold'}"
+                for k in ("H1", "H2", "H3")
+            )
+            + ".",
         ]
     if ev.reproducibility:
         r = ev.reproducibility
@@ -879,7 +1209,18 @@ def markdown(ev: Evaluation) -> str:
         ]
     if ev.latency:
         lines += ["", "## Latency (seconds per 1,000 posts)", ""]
-        lines += [f"- {k}: {v['seconds_per_1000_posts']:.1f}" for k, v in ev.latency.items()]
+        for k, v in ev.latency.items():
+            line = f"- {k}: {v['seconds_per_1000_posts']:.1f}"
+            g = v.get("gpu")
+            if g:
+                line += (
+                    f"; GPU energy per 1,000 posts {g['energy_wh_net_per_1000_posts']:.2f} Wh "
+                    f"above idle ({g['energy_wh_gross_per_1000_posts']:.2f} Wh in all); "
+                    f"peak memory {g['peak_memory_mib'] / 1024:.1f} GiB "
+                    f"(idle {g['idle_memory_mib'] / 1024:.1f}); "
+                    f"peak power {g['peak_power_w']:.0f} W"
+                )
+            lines.append(line)
     lines += [
         "",
         "## Fallback rule",
@@ -949,8 +1290,22 @@ def log_to_mlflow(
         if ev.h4:
             for k in ("estimate", "lower", "p_value", "f1_a", "f1_b"):
                 metrics[f"h4.{k}"] = float(ev.h4[k])
+        if ev.h2:
+            for k in ("estimate", "lower", "p_value", "f1_a", "f1_b"):
+                metrics[f"h2.{k}"] = float(ev.h2[k])
+        if ev.h3:
+            for k in ("estimate", "lower", "p_value", "f1_a", "f1_b"):
+                metrics[f"h3.{k}"] = float(ev.h3[k])
+        if ev.holm:
+            for k in ("H1", "H2", "H3"):
+                metrics[f"holm.{k}.holds"] = float(ev.holm[k]["holds"])
         for name, lat in ev.latency.items():
             metrics[f"{name}.seconds_per_1000_posts"] = float(lat["seconds_per_1000_posts"])
+            if lat.get("gpu"):
+                metrics[f"{name}.energy_wh_net_per_1000_posts"] = float(
+                    lat["gpu"]["energy_wh_net_per_1000_posts"]
+                )
+                metrics[f"{name}.peak_memory_mib"] = float(lat["gpu"]["peak_memory_mib"])
         if ev.reproducibility:
             metrics["semif.repeat.same_all_labels"] = float(ev.reproducibility["same_all_labels"])
         mlflow.log_metrics(metrics)

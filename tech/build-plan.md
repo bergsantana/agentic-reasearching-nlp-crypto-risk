@@ -37,7 +37,7 @@ flowchart LR
   S9 --> C[Confirmatory period, 3 months]
 ```
 
-**Critical path:** 0 → 1 → 3 → 4 → 6 → 8 → 9. Labeling (step 4) is the longest link, because of the 2,000 posts and the 2-week wait before re-labeling. Steps 3b, 5 and 7 run in parallel with it and are not on the critical path, unless they run late.
+**Critical path:** 0 → 1 → 3 → 4 → 6 → 8 → 9. Labeling (step 4) is the longest link, because of the 1,000 posts (re-labeling was dropped on 9 Dec 2026). Steps 3b, 5 and 7 run in parallel with it and are not on the critical path, unless they run late.
 
 Steps 5, 6 and 7 each finish by **swapping their real component into the thin loop** from step 3b, replacing a stand-in.
 
@@ -52,7 +52,7 @@ Effort is in focused working days and is a rough first guess. Replace it with yo
 | 2. Pre-registration ledger | 0 | 3–5 | 1 | all registrations |
 | 3. Normalize, dedupe, pseudonymize | 1 | 3–5 | 2, 5 | 2 |
 | 3b. Thin end-to-end loop with stand-ins | 2, 3 | 3–5 | 4, 5 | — |
-| 4. Labeling: manual, 2,000 posts, re-label 200 | 2, 3 | 2–3 manual + 5–8 labeling + 1 re-label, with at least 14 calendar days between labeling and re-labeling | 3b, 5, 7 | 3 |
+| 4. Labeling: manual, 1,000 posts (no re-labeling) | 2, 3 | 2–3 manual + 5–8 labeling | 3b, 5, 7 | 3 |
 | 5. Market features and statistics arm | 1 (Binance only) | 7–10 | 3, 3b, 4, 7 | 5 (arm 1) |
 | 6. Classifier serving and bake-off | 2, 4 | 7–10 | 7 | 3 (H4) |
 | 7. Agent foundation (MCP, LangGraph, Langfuse) and researcher control panel | 3b | 9–13 | 4, 5, 6 | checkpoints, interventions |
@@ -71,7 +71,7 @@ Labeling is tiring done in long blocks, so do it in daily 1–2 hour sessions al
 | A | Steps 0, 1, 2 | Collectors start running as soon as step 1 works. Grafana watches them from day one. |
 | B | Step 3, then 3b | Write the labeling manual and register it (step 4). First 24-hour smoke run of the thin loop. |
 | C | Steps 5 and 7 | Daily labeling sessions (step 4). Arm 1 replaces the baseline in the thin loop. |
-| D | Step 6 | Re-label 200 posts once 14 days have passed. SemIf replaces the stand-in classifier. Second smoke run. |
+| D | Step 6 | SemIf replaces the stand-in classifier. Second smoke run. |
 | E | Step 8 | Collectors and the development data keep growing. Third smoke run with the real agents. |
 | F | Step 9 | Pilot runs for `pilot_days`. Fix bugs, run the power simulation, register H1–H3. |
 | G | Confirmatory period | See "During the confirmatory period" |
@@ -180,8 +180,8 @@ Into `clean.posts` (`db/init/004_clean.sql`), every 10 minutes. Filters set flag
 - [ ] Labeling manual written and registered in the ledger (draft: `src/cryptonlp/labeling/manual.md`, review it, then `cryptonlp ledger register-document ... --kind labeling_manual`)
 - [x] Label Studio set up with the five tasks (Compose service `label-studio`, profile `collect`, own database; interface generated from `labeling/tasks.py`; tested against 1.23.2). Deploy: `docker compose --profile collect up -d`, then a personal access token in `.env`
 - [x] Sampling: daily batches stratified by platform and by scam/promotion candidates (10%), strata N and n recorded, seed recorded (`labeling draw`)
-- [ ] 2,000 labeled (`labeling draw` each day, `labeling pull` after each session; hourly sync in the scheduler)
-- [ ] 200 re-labeled at least 14 days later (`labeling relabel`); Cohen's kappa computed (`labeling agreement`)
+- [ ] 1,000 labeled (`labeling draw` each day, `labeling pull` after each session; hourly sync in the scheduler)
+- [x] Re-labeling dropped on 9 Dec 2026 (manual v1.4): no kappa, no measure of the suggestions' pull
 - [ ] Time split: oldest 500 for calibration, newest 1,500 for the test (`labeling freeze`, once)
 - [ ] **Check:** labeled set and holdout accepted (stage 3 approval: `cryptonlp ledger intervene --stage 3 --type approval --checkpoint`)
 

@@ -29,10 +29,12 @@ from cryptonlp.collectors import binance, bluesky, deletions, mastodon, replay, 
 from cryptonlp.collectors.common import Recorder, WatchFilter, http_client
 from cryptonlp.config import CollectorsConfig, load_config
 from cryptonlp.forecast.config import load_loop_config
+from cryptonlp.labeling import MANUAL as LABELING_MANUAL
 from cryptonlp.labeling import agreement as labeling_agreement
 from cryptonlp.labeling import sample as labeling_sample
 from cryptonlp.labeling import store as labeling_store
-from cryptonlp.labeling.config import load_labeling_config
+from cryptonlp.labeling import suggest as labeling_suggest
+from cryptonlp.labeling.config import LabelingConfig, load_labeling_config
 from cryptonlp.labeling.studio import Studio, StudioError
 from cryptonlp.labeling.tasks import label_config
 from cryptonlp.ledger import check as ledger_check
@@ -635,7 +637,52 @@ def _draw_and_push(args: argparse.Namespace, draw: Callable[..., labeling_sample
             project = labeling_store.push(
                 conn, studio, batch.batch_id, prefix="TEST " if args.test else ""
             )
-    print(f"Label Studio project {project}: {config.studio.url}/projects/{project}")
+        conn.commit()
+        print(f"Label Studio project {project}: {config.studio.url}/projects/{project}")
+        if batch.pass_ == labeling_sample.PASS1 and config.suggest.enabled:
+            try:
+                _suggest(conn, settings, config, batch.batch_id, run_id)
+            except (labeling_suggest.SuggestError, ClassifyError) as exc:
+                print(
+                    f"no suggestions yet ({exc}); once fixed, run "
+                    f"`cryptonlp labeling suggest {batch.batch_id}` before labeling",
+                    flush=True,
+                )
+
+
+def _suggest(
+    conn: psycopg.Connection,
+    settings: Settings,
+    config: LabelingConfig,
+    batch_id: int,
+    run_id: str,
+) -> None:
+    manual = labeling_suggest.registered_manual(
+        conn, Path(LABELING_MANUAL), config.suggest.manual_version
+    )
+    with labeling_suggest.make_suggester(config.suggest, manual, settings.suggest_url) as s:
+        print(f"suggesting with {s.model_version}", flush=True)
+        stats = labeling_suggest.suggest_batch(conn, s, batch_id, run_id=run_id)
+    conn.commit()
+    print(
+        f"{stats.asked} posts asked, {stats.stored} suggestions stored, {stats.failed} invalid "
+        "(those start empty)",
+        flush=True,
+    )
+    with _studio(settings) as studio:
+        pushed = labeling_suggest.push_suggestions(conn, studio, batch_id)
+    print(f"{pushed} suggestions in Label Studio", flush=True)
+
+
+def cmd_labeling_suggest(args: argparse.Namespace) -> None:
+    settings = Settings()
+    config = load_labeling_config(settings.labeling_config_path)
+    if not config.suggest.enabled:
+        raise SystemExit("suggestions are off (config/labeling.toml [suggest] enabled)")
+    run_id = new_run_id()
+    print(f"run ID {run_id}", flush=True)
+    with _ledger_conn(args) as conn:
+        _suggest(conn, settings, config, args.batch, run_id)
 
 
 def cmd_labeling_draw(args: argparse.Namespace) -> None:
@@ -644,7 +691,14 @@ def cmd_labeling_draw(args: argparse.Namespace) -> None:
     def draw(conn: psycopg.Connection, config: Any, *, now: datetime, run_id: str) -> Any:
         the_day = day or (now - timedelta(days=1)).date()
         return labeling_sample.draw_pass1(
-            conn, config, the_day, now=now, run_id=run_id, size=args.size, seed=args.seed
+            conn,
+            config,
+            the_day,
+            now=now,
+            run_id=run_id,
+            size=args.size,
+            seed=args.seed,
+            sources=[args.source] if args.source else None,
         )
 
     _draw_and_push(args, draw)
@@ -806,7 +860,8 @@ def cmd_bakeoff_export(args: argparse.Namespace) -> None:
     print(json.dumps(manifest, indent=2, default=str))
     print(
         f"run directory {out}. Next: `cryptonlp classify bakeoff semif {run_id}`, `... vader "
-        f"{run_id}`, and `docker compose run --rm hf-scorer <cryptobert|finbert|openjev> "
+        f"{run_id}`, `... tfidf {run_id}`, and `docker compose run --rm hf-scorer "
+        f"<cryptobert|finbert|openjev|laya> "
         f"data/bakeoff/{run_id}`. The directory holds post text: never commit it."
     )
 
@@ -829,6 +884,21 @@ def cmd_bakeoff_vader(args: argparse.Namespace) -> None:
     from cryptonlp.classify import bakeoff
 
     print(json.dumps(bakeoff.score_vader(_bakeoff_run(args.run)), indent=2))
+
+
+def cmd_bakeoff_autotrust(args: argparse.Namespace) -> None:
+    from cryptonlp.classify import bakeoff
+
+    config = load_classify_config(Settings().classify_config_path)
+    meta = bakeoff.score_autotrust(_bakeoff_run(args.run), config, url=args.url)
+    print(json.dumps(meta, indent=2))
+
+
+def cmd_bakeoff_tfidf(args: argparse.Namespace) -> None:
+    from cryptonlp.classify import bakeoff
+
+    config = load_classify_config(Settings().classify_config_path)
+    print(json.dumps(bakeoff.score_tfidf(_bakeoff_run(args.run), config), indent=2))
 
 
 def cmd_bakeoff_evaluate(args: argparse.Namespace) -> None:
@@ -868,7 +938,7 @@ def cmd_classify_register_h4(args: argparse.Namespace) -> None:
     config = load_classify_config(settings.classify_config_path)
     run_id = new_run_id()
     phase = Phase(args.phase or settings.phase)
-    document, hypothesis, package = register.records(
+    document, hypotheses, package = register.records(
         config, labeled_set=Path(args.labeled_set), phase=phase, run_id=run_id
     )
     print(f"run ID {run_id}", flush=True)
@@ -880,7 +950,7 @@ def cmd_classify_register_h4(args: argparse.Namespace) -> None:
                     "version": document.version,
                     "sha256": document.content_sha256,
                 },
-                "hypothesis": hypothesis.model_dump(mode="json"),
+                "hypotheses": [h.model_dump(mode="json") for h in hypotheses],
                 "package": {k: v for k, v in package.items() if k not in {"phase"}},
             },
             indent=2,
@@ -924,7 +994,11 @@ def _add_classify_parser(sub: Any) -> None:
     q.add_argument("--test", action="store_true", help="the test database instead")
     q.set_defaults(func=cmd_classify_embed)
 
-    q = c_sub.add_parser("register-h4", help="register the rubric, H4 and its package")
+    q = c_sub.add_parser(
+        "register-hypotheses",
+        aliases=["register-h4"],
+        help="register the rubric, H1 and H2 and their packages",
+    )
     q.add_argument(
         "--labeled-set",
         required=True,
@@ -942,7 +1016,7 @@ def _add_classify_parser(sub: Any) -> None:
         "--split",
         required=True,
         choices=["calibration", "test", "all"],
-        help="test needs H4 registered first",
+        help="test needs H1 and H2 registered first",
     )
     q.add_argument("--test", action="store_true", help="the test database instead")
     q.set_defaults(func=cmd_bakeoff_export)
@@ -952,7 +1026,18 @@ def _add_classify_parser(sub: Any) -> None:
     q = b_sub.add_parser("vader", help="score a run with VADER")
     q.add_argument("run")
     q.set_defaults(func=cmd_bakeoff_vader)
-    q = b_sub.add_parser("evaluate", help="calibrate, score, test H4, report, log to MLflow")
+    q = b_sub.add_parser(
+        "autotrust", help="score a run with AutoTrust's JEV-9B (Ollama /v1/systemone)"
+    )
+    q.add_argument("run")
+    q.add_argument("--url", help="default [bakeoff.autotrust] url")
+    q.set_defaults(func=cmd_bakeoff_autotrust)
+    q = b_sub.add_parser(
+        "tfidf", help="score a run with the trained reference (TF-IDF, out of fold)"
+    )
+    q.add_argument("run")
+    q.set_defaults(func=cmd_bakeoff_tfidf)
+    q = b_sub.add_parser("evaluate", help="calibrate, score, test H1 and H2, report, log to MLflow")
     q.add_argument("run")
     q.add_argument("--no-mlflow", action="store_true", help="only write the report")
     q.add_argument(
@@ -1035,6 +1120,11 @@ def _add_labeling_parser(sub: Any) -> None:
     q.add_argument("--day", help="UTC day to draw from, YYYY-MM-DD (default yesterday)")
     q.add_argument("--size", type=int, help="batch size (required for a top-up of a drawn day)")
     q.add_argument("--seed", type=int, help="default: a fresh random seed, recorded")
+    q.add_argument(
+        "--source",
+        choices=["bluesky", "mastodon"],
+        help="draw from this platform only (a platform top-up, manual v1.3)",
+    )
     q.add_argument("--no-push", action="store_true", help="draw only")
     q.set_defaults(func=cmd_labeling_draw)
 
@@ -1046,6 +1136,14 @@ def _add_labeling_parser(sub: Any) -> None:
     q = with_test(l_sub.add_parser("push", help="push a drawn batch to Label Studio"))
     q.add_argument("batch", type=int)
     q.set_defaults(func=cmd_labeling_push)
+
+    q = with_test(
+        l_sub.add_parser(
+            "suggest", help="model suggestions for a first-pass batch's unlabeled posts"
+        )
+    )
+    q.add_argument("batch", type=int)
+    q.set_defaults(func=cmd_labeling_suggest)
 
     q = l_sub.add_parser("pull", help="copy annotations from Label Studio (also hourly)")
     q.set_defaults(func=lambda a: run_job("labeling_sync", job_labeling_sync, a))
@@ -1176,6 +1274,7 @@ def main(argv: list[str] | None = None) -> None:
         PseudonymKeyError,
         labeling_sample.DrawError,
         labeling_store.FreezeError,
+        labeling_suggest.SuggestError,
         StudioError,
         ClassifyError,
     ) as exc:

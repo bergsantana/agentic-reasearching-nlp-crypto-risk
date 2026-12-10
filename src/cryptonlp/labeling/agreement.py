@@ -4,6 +4,12 @@ Single-label tasks (sentiment, scam, event): Cohen's kappa over the paired posts
 tasks (topic, entity): Cohen's kappa for each label as a yes/no decision, their unweighted
 mean over the labels used, and the share of posts with exactly the same set. Pairs where either
 pass flagged a problem (not English, unreadable) are counted, not scored.
+
+Suggestions (manual v1.1): the first pass opens with a model's answers selected, the
+re-labeling does not. On the re-labeled posts that had a suggestion, the share of answers equal
+to the suggestion in the first pass, minus that share in the blind re-labeling, is how far the
+suggestions pulled the labels (``suggestion_pull``, per task). Near 0: the annotator kept the
+suggestion only when they would have chosen it anyway.
 """
 
 from __future__ import annotations
@@ -83,4 +89,48 @@ def agreement(conn: psycopg.Connection, min_gap: timedelta) -> dict[str, Any]:
         report["tasks"][task.value] = task_agreement(
             task, [a[task.value] for a, _ in scored], [b[task.value] for _, b in scored]
         )
+    report["suggestions"] = suggestion_pull(conn)
     return report
+
+
+def suggestion_pull(conn: psycopg.Connection) -> dict[str, Any]:
+    """Agreement with the suggestion: all suggested first-pass posts, and the re-labeled ones
+    with and without the suggestion shown."""
+    shown = conn.execute(
+        """
+        SELECT s.labels, a.labels
+        FROM labeling.suggestions s
+        JOIN labeling.current a USING (item_id)
+        WHERE s.pushed_at IS NOT NULL AND a.labels IS NOT NULL
+        """
+    ).fetchall()
+    paired = conn.execute(
+        """
+        SELECT s.labels, a.labels, b.labels
+        FROM labeling.items r
+        JOIN labeling.current b ON b.item_id = r.item_id
+        JOIN labeling.items f ON f.pass = %s AND f.source = r.source AND f.uri = r.uri
+        JOIN labeling.current a ON a.item_id = f.item_id
+        JOIN labeling.suggestions s ON s.item_id = f.item_id AND s.pushed_at IS NOT NULL
+        WHERE r.pass = %s AND a.labels IS NOT NULL AND b.labels IS NOT NULL
+        """,
+        (PASS1, RELABEL),
+    ).fetchall()
+
+    def same(pairs: Sequence[tuple[Any, Any]], task: str) -> float | None:
+        if not pairs:
+            return None
+        return sum(set(x[task]) == set(y[task]) for x, y in pairs) / len(pairs)
+
+    tasks: dict[str, Any] = {}
+    for task in Task:
+        t = task.value
+        with_shown = same([(s, a) for s, a, _ in paired], t)
+        blind = same([(s, b) for s, _, b in paired], t)
+        tasks[t] = {
+            "kept_all_suggested": same(shown, t),
+            "kept_relabeled_first_pass": with_shown,
+            "matched_relabeled_blind": blind,
+            "pull": None if with_shown is None or blind is None else with_shown - blind,
+        }
+    return {"suggested": len(shown), "suggested_and_relabeled": len(paired), "tasks": tasks}

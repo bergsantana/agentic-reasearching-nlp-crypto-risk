@@ -145,6 +145,37 @@ class VllmClient:
             raise VllmError(f"logits missing for tokens {missing}")
         return [float(top[TOKEN_KEY.format(t)]) for t in token_ids]
 
+    # --- generation ------------------------------------------------------------------------------
+
+    def chat_json(
+        self,
+        messages: Sequence[dict[str, str]],
+        schema: dict[str, Any],
+        *,
+        max_tokens: int,
+        seed: int = 0,
+    ) -> str:
+        """A greedy chat answer constrained to ``schema`` (vLLM structured outputs), as text."""
+        data = self._post(
+            "/v1/chat/completions",
+            {
+                "model": self.model,
+                "messages": list(messages),
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "seed": seed,
+                "repetition_penalty": 1.0,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": schema, "strict": True},
+                },
+            },
+        )
+        try:
+            return str(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise VllmError(f"no answer in the response: {str(data)[:300]}") from exc
+
     # --- embeddings ----------------------------------------------------------------------------
 
     def embed(self, texts: Sequence[str], *, max_tokens: int | None = None) -> list[list[float]]:
