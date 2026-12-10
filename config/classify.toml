@@ -31,10 +31,11 @@ timeout_seconds = 120
 # calibrate` (SemIf's own method: softmax(logits / T), T minimizing the log loss). 1.0 means
 # uncalibrated. Changing a value changes the model version, so posts are labeled again.
 [semif.temperatures]
-sentiment = 1.0
-topic = 1.0
-scam = 1.0
-event = 1.0
+# Fitted on the 300 calibration posts (run 20261209T195119Z), 9 Dec 2026.
+sentiment = 1.5095
+topic = 1.8106
+scam = 0.9757
+event = 1.6031
 
 # Embeddings for the Analyst's semantic search (pgvector, clean.embeddings). Compose service
 # `embed`, profile "gpu".
