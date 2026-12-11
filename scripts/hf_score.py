@@ -16,7 +16,10 @@ Writes ``<model>.jsonl`` and ``<model>-meta.json`` there, and nothing else.
   ``The answer to "<question>" is <option>: <description>`` (its ``code/openjev_decide.py``), and
   the output is P(entailment) per option, scored as its ``modeling_openjev.py`` does
   (``Premise: ...\\nHypothesis: ...``, right padding, last-token pooling, softmax over its three
-  classes).
+  classes). By default in fixed batches of 16, as in the registered run. With
+  ``OPENJEV_TOKEN_BUDGET=4096`` a batch holds as many rows as fit in that many tokens, so very
+  long posts no longer overflow the card (about 8 times faster; the same option on 99.89% of
+  decisions on the calibration posts, 10 Dec 2026).
 - Laya (Convai Innovations, English checkpoint, zero-shot): every rubric decision becomes one
   ``choice`` question whose options are keyed A, B, ... (neutral keys: the model card warns that
   an option's name can steer the answer), with the rubric's question and option descriptions. One
@@ -208,6 +211,52 @@ def openjev_entailment(
     return out
 
 
+@torch.inference_mode()
+def entailment_by_tokens(
+    tok, model, pairs: list, max_tokens: int, device: str, budget: int, max_batch: int = 32
+) -> list[float]:
+    """The registered scoring with one change: a batch holds as many pairs as fit in ``budget``
+    tokens (rows times the longest row), not a fixed 16. Many short posts go together and a very
+    long one goes almost alone, so no batch outgrows the card. Same template, padding, pooling
+    and head as ``openjev_entailment``."""
+    template = (
+        getattr(model.config, "nli_template", None)
+        or "Premise: {premise}\nHypothesis: {hypothesis}"
+    )
+    labels = {v: int(k) for k, v in model.config.id2label.items()}
+    ent = labels[ENTAILMENT]
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    tok.padding_side = "right"
+    if model.config.get_text_config().pad_token_id is None:
+        model.config.get_text_config().pad_token_id = tok.pad_token_id
+    backbone = getattr(model, model.base_model_prefix)
+    texts = [template.format(premise=p.strip(), hypothesis=h.strip()) for p, h in pairs]
+    lengths = [len(ids) for ids in tok(texts, truncation=True, max_length=max_tokens)["input_ids"]]
+    batches: list[list[int]] = [[]]
+    for i in sorted(range(len(texts)), key=lengths.__getitem__):  # shortest first
+        grown = len(batches[-1]) + 1
+        if batches[-1] and (grown * lengths[i] > budget or grown > max_batch):
+            batches.append([])
+        batches[-1].append(i)
+    out: list[float] = [float("nan")] * len(texts)
+    for idx in batches:
+        enc = tok(
+            [texts[i] for i in idx],
+            truncation=True,
+            max_length=max_tokens,
+            padding=True,
+            return_tensors="pt",
+        ).to(device)
+        h = backbone(**enc).last_hidden_state
+        last = enc["attention_mask"].sum(1) - 1
+        pooled = h[torch.arange(h.shape[0], device=h.device), last]
+        probs = torch.softmax(model.score(pooled).float(), -1).cpu()
+        for i, row in zip(idx, probs, strict=True):
+            out[i] = float(row[ent])
+    return out
+
+
 # Free memory each model needs before it may start, in GiB (GPU, RAM). OpenJev 4B holds 8.5 GiB
 # of BF16 weights; 4 Nov 2026, scorers next to the vLLM servers pushed Docker past its RAM cap
 # and Postgres into crash recovery, so the scorer refuses instead of trying.
@@ -244,6 +293,12 @@ def give_back(*paths: Path) -> None:
             os.chown(path, int(uid), int(gid))
 
 
+def token_budget() -> int:
+    """OPENJEV_TOKEN_BUDGET: 0 or unset scores OpenJev in fixed batches of 16, as the registered
+    run did; a number sizes its batches by tokens instead (the faster setup)."""
+    return int(os.environ.get("OPENJEV_TOKEN_BUDGET") or 0)
+
+
 def score_hf(
     name: str, cfg: dict, run: Path, rows: list[dict], tok, model, device: str
 ) -> list[dict]:
@@ -260,7 +315,13 @@ def score_hf(
                     )
                     pairs.append((r["text"], hyp))
                     keys.append((r["item_id"], d["id"], o["id"]))
-        ent = openjev_entailment(tok, model, pairs, cfg["max_tokens"], device, batch=16)
+        budget = token_budget()
+        if budget:
+            model.config.use_cache = False
+            model.config.get_text_config().use_cache = False
+            ent = entailment_by_tokens(tok, model, pairs, cfg["max_tokens"], device, budget)
+        else:
+            ent = openjev_entailment(tok, model, pairs, cfg["max_tokens"], device, batch=16)
         grouped: dict[tuple, dict] = {}
         for (item_id, decision, option), p in zip(keys, ent, strict=True):
             g = grouped.setdefault(
@@ -284,6 +345,9 @@ def main() -> None:
     name, run = sys.argv[1], Path(sys.argv[2])
     if not run.is_absolute():
         run = ROOT / run
+    fast = name == "openjev" and token_budget() > 0
+    if fast:  # before the first CUDA allocation: segments that grow instead of fragmenting
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     cfg = load_config(name)
     rows = read_inputs(run)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -301,6 +365,9 @@ def main() -> None:
             results = score_hf(name, cfg, run, rows, tok, model, device)
             score_seconds = time.perf_counter() - t1
         extra = {"gpu": meter.summary(len(rows))}
+        if fast:
+            extra["token_budget"] = token_budget()
+            extra["alloc_conf"] = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     tmp = run / f".{name}.jsonl.tmp"
     tmp.write_text("".join(json.dumps(r) + "\n" for r in results))
     os.replace(tmp, run / f"{name}.jsonl")
