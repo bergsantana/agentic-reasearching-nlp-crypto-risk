@@ -130,5 +130,24 @@ class Studio:
         )
         return cast(list[dict[str, Any]], r.json())
 
+    def show_predictions(self, project_id: int, model_version: str) -> None:
+        """Open every task with this model version's prediction already selected (the
+        annotator corrects it and submits)."""
+        self._call(
+            "PATCH",
+            f"/api/projects/{project_id}",
+            json={"show_collab_predictions": True, "model_version": model_version},
+        )
+
+    def create_prediction(
+        self, task_id: int, result: Sequence[dict[str, Any]], model_version: str
+    ) -> int:
+        r = self._call(
+            "POST",
+            "/api/predictions",
+            json={"task": task_id, "result": list(result), "model_version": model_version},
+        )
+        return cast(int, r.json()["id"])
+
     def delete_task(self, task_id: int) -> None:
         self._call("DELETE", f"/api/tasks/{task_id}/")

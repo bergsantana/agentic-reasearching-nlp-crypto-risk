@@ -163,6 +163,55 @@ class HfModel(Record):
     labels: dict[str, str] = Field(default_factory=dict)
 
 
+class LayaModel(Record):
+    """Convai Innovations' Laya, the English checkpoint (ModernBERT-large + decision head), run
+    with the `laya` package pinned by version and wheel hash. Zero-shot: no fine-tuning."""
+
+    repo: str = "convaiinnovations/laya"
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    package: str = "laya"
+    package_version: str
+    package_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Token budgets per call: the checkpoint's own are 512 and 192 (its config); the head budget
+    # holds the options, and the rubric's five-option decisions need more than 192.
+    max_len: int = Field(default=512, gt=0)
+    head_max_len: int = Field(default=320, gt=0)
+    batch: int = Field(default=16, gt=0)
+
+    @model_validator(mode="after")
+    def _room_for_the_post(self) -> LayaModel:
+        if self.head_max_len >= self.max_len - 64:
+            raise ValueError("head_max_len leaves less than 64 tokens for the post")
+        return self
+
+
+class AutotrustModel(Record):
+    """AutoTrust's JEV-9B: an open student of TypeSafe's Jev 1.13 (not TypeSafe's model), served
+    by Ollama's /v1/systemone (the Jev request format). Pinned by the manifest hash of the Ollama
+    build, which the scorer checks against the server before it asks anything."""
+
+    model: str = "autotrust-jev:9b"
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_repo: str = "autotrust/JEV-9B"
+    source_revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    ollama_image: str = "ollama/ollama:0.40.21"
+    url: str = "http://127.0.0.1:11435"
+    concurrency: int = Field(default=4, gt=0)
+    timeout_seconds: float = Field(default=120, gt=0)
+
+
+class TfidfModel(Record):
+    """The trained reference: TF-IDF and logistic regression on the author's labels, scored out
+    of fold (every post is scored by a model that never saw it). Not a hypothesis."""
+
+    folds: int = Field(default=5, ge=2)
+    seed: int = 20261209
+    c: float = Field(default=1.0, gt=0)
+    ngram_max: int = Field(default=2, ge=1, le=3)
+    min_df: int = Field(default=2, ge=1)
+    max_features: int = Field(default=20000, gt=0)
+
+
 class BakeoffSection(Record):
     mlflow_experiment: str = "classifier-bakeoff"
     ece_bins: int = Field(default=15, gt=1)
@@ -170,6 +219,9 @@ class BakeoffSection(Record):
     cryptobert: HfModel
     finbert: HfModel
     openjev: HfModel
+    laya: LayaModel
+    autotrust: AutotrustModel
+    tfidf: TfidfModel = TfidfModel()
 
     @model_validator(mode="after")
     def _sentiment_maps(self) -> BakeoffSection:

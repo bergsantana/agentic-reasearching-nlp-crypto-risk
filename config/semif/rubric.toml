@@ -3,10 +3,10 @@
 # (src/cryptonlp/labeling/manual.md, section 5), which the human labels follow too.
 #
 # Rules (article Section 4.7; paper/claims.md P18):
-# - Tune this file only on the 500 calibration posts (`cryptonlp classify bakeoff ... --split
+# - Tune this file only on the 300 calibration posts (`cryptonlp classify bakeoff ... --split
 #   calibration`), never on the test posts.
-# - Then register it in the ledger with H4 (`cryptonlp classify register-h4`), before the 1,500
-#   test posts are scored. Its hash is part of the prompt hash on every label.
+# - Then register it in the ledger with H1 to H3 (`cryptonlp classify register-hypotheses`), before
+#   the test posts are scored. Its hash is part of the prompt hash on every label.
 # - After registration, a change is a new version: bump `version`, register it again with the
 #   reason, and report it in the table of deviations.
 #
@@ -16,7 +16,7 @@
 # each topic is its own yes/no decision; "other" is the outcome when no topic gets "yes"
 # (paper/claims.md M21).
 
-version = "draft-1"
+version = "1.0"
 
 [[decisions]]
 id = "sentiment"

@@ -117,3 +117,19 @@ LEFT JOIN labeling.current c USING (item_id)
 GROUP BY b.batch_id;
 
 GRANT SELECT ON monitoring.labeling_progress TO grafana_reader;
+
+-- Model suggestions shown in Label Studio on first-pass posts (manual v1.1, section 3): what
+-- the suggester answered, and when it reached Label Studio. A post gets a suggestion only if it
+-- had no annotation when the suggestion was pushed, so "suggested" means the annotator saw it.
+-- The re-labeling pass never gets one (blind).
+CREATE TABLE IF NOT EXISTS labeling.suggestions (
+    item_id               bigint      PRIMARY KEY REFERENCES labeling.items (item_id) ON DELETE CASCADE,
+    model_version         text        NOT NULL CHECK (model_version <> ''),
+    labels                jsonb       NOT NULL CHECK (jsonb_typeof(labels) = 'object'),
+    raw                   text        NOT NULL,  -- the model's answer, as returned
+    suggested_at          timestamptz NOT NULL DEFAULT now(),
+    run_id                text        NOT NULL,
+    studio_prediction_id  integer     UNIQUE,
+    pushed_at             timestamptz,
+    CHECK ((studio_prediction_id IS NULL) = (pushed_at IS NULL))
+);

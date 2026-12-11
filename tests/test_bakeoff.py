@@ -157,6 +157,40 @@ def labeled(day: psycopg.Connection, tmp_path: Path) -> Iterator[tuple[psycopg.C
     clear_ledger(day)
 
 
+def fake_ollama(cfg: ClassifyConfig, *, digest: str | None = None, models: bool = True) -> Any:
+    """An Ollama /v1/systemone that answers with random probabilities, in its response shape."""
+    import httpx
+
+    rng = random.Random(8)
+    pinned = cfg.bakeoff.autotrust
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/tags":
+            listed = [{"name": pinned.model, "digest": digest or pinned.manifest_sha256}]
+            return httpx.Response(200, json={"models": listed if models else []})
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.21"})
+        assert path == "/v1/systemone"
+        body = json.loads(request.content)
+        assert body["model"] == pinned.model and isinstance(body["state"], str)
+        answers = {}
+        for qid, q in body["questions"].items():
+            assert q["type"] == "choice" and next(iter(q["criteria"])) == "A"  # neutral keys
+            w = [rng.random() for _ in q["criteria"]]
+            answers[qid] = {
+                "type": "choice",
+                "choice": "A",
+                "probabilities": {
+                    k: round(x / sum(w), 4) for k, x in zip(q["criteria"], w, strict=True)
+                },
+                "confidence": 0.5,
+            }
+        return httpx.Response(200, json={"model": pinned.model, "answers": answers})
+
+    return httpx.Client(transport=httpx.MockTransport(handler), base_url="http://ollama.test")
+
+
 def fake_hf_scores(run: Path, cfg: ClassifyConfig) -> None:
     """What scripts/hf_score.py writes, with random numbers."""
     rng = random.Random(4)
@@ -189,6 +223,20 @@ def fake_hf_scores(run: Path, cfg: ClassifyConfig) -> None:
         for d in rubric["decisions"]
     ]
     (run / "openjev.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    laya_rows = []
+    for r in inputs:
+        for d in rubric["decisions"]:
+            w = [rng.random() for _ in d["options"]]
+            laya_rows.append(
+                {
+                    "item_id": r["item_id"],
+                    "decision": d["id"],
+                    "option_ids": [o["id"] for o in d["options"]],
+                    "probabilities": [round(x / sum(w), 4) for x in w],  # four decimals, as Laya
+                }
+            )
+    (run / "laya.jsonl").write_text("".join(json.dumps(x) + "\n" for x in laya_rows))
+    (run / "laya-meta.json").write_text(json.dumps({"posts": len(inputs), "score_seconds": 0.5}))
 
 
 @pytest.mark.db
@@ -222,12 +270,30 @@ def test_bakeoff_from_the_labeled_set_to_h4(
     entries = register.register(
         conn, decided, labeled_set=labeled_set, phase=Phase.DEVELOPMENT, run_id=RUN
     )
-    assert [e.table for e in entries] == ["documents", "hypotheses", "experiment_packages"]
-    h4 = conn.execute(
-        "SELECT statement, analysis_plan ->> 'margin' FROM ledger.hypotheses "
-        "WHERE hypothesis_key = 'H4'"
+    assert [e.table for e in entries] == [
+        "documents",
+        "hypotheses",
+        "hypotheses",
+        "hypotheses",
+        "experiment_packages",
+        "experiment_packages",
+        "experiment_packages",
+    ]
+    stated = dict(
+        conn.execute(
+            "SELECT hypothesis_key, statement FROM ledger.hypotheses ORDER BY hypothesis_key"
+        ).fetchall()
+    )
+    assert stated == {
+        "H1": register.h1_statement(decided.h4.margin),
+        "H2": register.h2_statement(decided.h4.margin),
+        "H3": register.h3_statement(decided.h4.margin),
+    }
+    assert "0,07" in stated["H1"] or "," in stated["H1"]  # decimal comma, as in the proposal
+    margin = conn.execute(
+        "SELECT analysis_plan ->> 'margin' FROM ledger.hypotheses WHERE hypothesis_key = 'H1'"
     ).fetchone()
-    assert h4 == (register.H4_STATEMENT, "0.05")
+    assert margin == (str(decided.h4.margin),)
 
     # A different rubric or temperature than the registered one is still refused.
     hotter = decided.model_copy(
@@ -245,17 +311,48 @@ def test_bakeoff_from_the_labeled_set_to_h4(
     run = tmp_path / "all"
     manifest = bakeoff.export(conn, decided, run, splits=["calibration", "test"], run_id=RUN)
     assert manifest["counts"] == {"calibration": 5, "test": 9}
-    assert manifest["h4_registration"]["seq"] == entries[2].seq
+    assert manifest["h4_registration"]["seq"] == entries[4].seq
+    assert manifest["h4_registration"]["h2"]["seq"] == entries[5].seq
+    assert manifest["h4_registration"]["h3"]["seq"] == entries[6].seq
+    # Another Laya spec than the registered one is refused too.
+    other_laya = decided.model_copy(
+        update={
+            "bakeoff": decided.bakeoff.model_copy(
+                update={"laya": decided.bakeoff.laya.model_copy(update={"head_max_len": 256})}
+            )
+        }
+    )
+    with pytest.raises(bakeoff.BakeoffError, match="registered"):
+        bakeoff.export(conn, other_laya, tmp_path / "laya", splits=["test"], run_id=RUN)
+    other_autotrust = decided.model_copy(
+        update={
+            "bakeoff": decided.bakeoff.model_copy(
+                update={
+                    "autotrust": decided.bakeoff.autotrust.model_copy(update={"concurrency": 9})
+                }
+            )
+        }
+    )
+    with pytest.raises(bakeoff.BakeoffError, match="registered"):
+        bakeoff.export(conn, other_autotrust, tmp_path / "at", splits=["test"], run_id=RUN)
     meta = bakeoff.score_semif(run, clf, repeat=4)
     assert meta["posts"] == 14 and meta["decisions"] == 14 * 9 and meta["repeat_posts"] == 4
     bakeoff.score_vader(run)
+    meta = bakeoff.score_autotrust(run, decided, client=fake_ollama(decided))
+    assert meta["posts"] == 14 and meta["decisions"] == 14 * 9
+    assert meta["manifest_sha256"] == decided.bakeoff.autotrust.manifest_sha256
+    tf = bakeoff.score_tfidf(run, decided)
+    assert tf["posts"] == 14 and tf["folds"] == decided.bakeoff.tfidf.folds
     fake_hf_scores(run, decided)
     ev = bakeoff.evaluate(run, decided, eval_run_id=RUN)
     assert ev.split == "test" and ev.models == [
+        "autotrust",
         "cryptobert",
         "finbert",
+        "laya",
         "openjev",
         "semif",
+        "tfidf",
         "vader",
     ]
     tasks = {(r["model"], r["task"]) for r in ev.metrics}
@@ -273,16 +370,50 @@ def test_bakeoff_from_the_labeled_set_to_h4(
     platforms = {r["platform"] for r in ev.metrics}
     assert platforms <= {"all", "bluesky", "mastodon"} and "all" in platforms
     assert ev.h4 is not None and ev.h4["n"] == 9 and ev.h4["decided"]
+    assert (ev.h4["a"], ev.h4["b"]) == ("semif", "cryptobert")
+    assert ev.h2 is not None and (ev.h2["a"], ev.h2["b"]) == ("laya", "semif")
+    assert ev.h3 is not None and (ev.h3["a"], ev.h3["b"]) == ("autotrust", "semif")
+    assert ev.holm is not None and set(ev.holm) == {"alpha", "method", "H1", "H2", "H3"}
+    by_p = sorted(("H1", "H2", "H3"), key=lambda k: ev.holm[k]["p_value"])
+    assert [ev.holm[k]["threshold"] for k in by_p] == [
+        decided.h4.alpha / 3,
+        decided.h4.alpha / 2,
+        decided.h4.alpha,
+    ]
     assert ev.reproducibility and ev.reproducibility["same_all_labels"] == 1.0  # deterministic
     assert set(ev.fallback["tasks"]) == {"sentiment", "topic", "scam", "event"}
     sentiment_fb = ev.fallback["tasks"]["sentiment"]
-    assert set(sentiment_fb["others"]) == {"cryptobert", "finbert", "openjev", "vader"}
-    assert set(ev.fallback["tasks"]["topic"]["others"]) == {"openjev"}
+    # The TF-IDF reference is scored and reported, but it is never a fallback candidate.
+    assert "tfidf" in ev.models
+    assert set(sentiment_fb["others"]) == {
+        "autotrust",
+        "cryptobert",
+        "finbert",
+        "laya",
+        "openjev",
+        "vader",
+    }
+    assert set(ev.fallback["tasks"]["topic"]["others"]) == {"autotrust", "laya", "openjev"}
     assert all(t["use"] in ev.models for t in ev.fallback["tasks"].values())
     assert ev.latency["semif"]["posts"] == 14
     report = bakeoff.write_report(run, ev)
-    assert "## H4" in (report / "report.md").read_text()
+    text = (report / "report.md").read_text()
+    assert "## H1" in text and "## H3" in text and "## Holm over H1, H2 and H3" in text
     assert (report / "metrics.csv").read_text().startswith("model,task,split")
+
+
+@pytest.mark.db
+def test_autotrust_refuses_a_missing_or_different_build(
+    labeled: tuple[psycopg.Connection, Path], cfg: ClassifyConfig, tmp_path: Path
+) -> None:
+    conn, _ = labeled
+    run = tmp_path / "cal"
+    bakeoff.export(conn, cfg, run, splits=["calibration"], run_id=RUN)
+    with pytest.raises(bakeoff.BakeoffError, match="not on the server"):
+        bakeoff.score_autotrust(run, cfg, client=fake_ollama(cfg, models=False))
+    with pytest.raises(bakeoff.BakeoffError, match="do not score with another build"):
+        bakeoff.score_autotrust(run, cfg, client=fake_ollama(cfg, digest="0" * 64))
+    assert not (run / "autotrust.jsonl").exists()
 
 
 @pytest.mark.db

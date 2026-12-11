@@ -6,8 +6,8 @@
 
 [sample]
 # Posts in the labeled set (first pass), and posts per daily batch: one batch a day, drawn
-# from the previous UTC day, so 2,000 posts take four labeling days.
-target = 2000
+# from the previous UTC day, so 1,000 posts take two labeling days (manual v1.2).
+target = 1000
 batch_size = 500
 # A day is drawn only once it has ended and this many minutes have passed, so every post
 # received that day is on disk and normalized (Bluesky writes every 10 minutes, normalization
@@ -48,16 +48,40 @@ patterns = [
     '\b(connect|verify|validate|sync) (your )?wallets?\b',
 ]
 
+# Retired on 9 Dec 2026 (manual v1.4): no re-labeling pass is drawn, so these two numbers are
+# not used. The `relabel` command and `agreement` report stay in the code, unused.
 [relabel]
 # Posts labeled a second time, blind to the first labels, to measure intra-annotator agreement.
-size = 200
+size = 100
 # Days between a post's first label (its last edit) and the draw of the re-labeling batch.
 min_gap_days = 14
 
 [split]
 # By time, on the receive time: the oldest posts calibrate the classifiers' probabilities, the
 # rest is the test set (claims M5). Fixed once, by `cryptonlp labeling freeze`.
-calibration = 500
+calibration = 300
+
+# Model suggestions (manual v1.1, section 3): Label Studio opens each first-pass post with a
+# model's answers already selected, and the annotator corrects them. The model is none of the
+# compared classifiers (SemIf, OpenJev, CryptoBERT, FinBERT, VADER), nor of their families, so
+# any pull of the suggestions on the labels does not favor one of them. Its prompt is section 5
+# of the registered manual, verbatim. Re-labeling is always blind: no suggestions there, which
+# is also what measures how much the suggestions move the labels (`cryptonlp labeling
+# agreement`). Compose service `suggester` (profile "suggest"); it needs the GPU, so stop
+# `semif` and `embed` first.
+[suggest]
+enabled = true
+# Suggestions are refused until this manual version is the latest registered in the ledger.
+manual_version = "1.4"
+# The vLLM server, as the host sees it (CRYPTONLP_SUGGEST_URL overrides).
+url = "http://127.0.0.1:8003"
+# Phi-4 (Microsoft, MIT), 4-bit weights so it fits the 16 GB card. Served under
+# "<model>@<revision>", so a server on another revision is refused.
+model = "RedHatAI/phi-4-quantized.w4a16"
+revision = "e05cd2e17a849b824c85d6acdec3f62be9cd24c1"
+max_tokens = 200
+concurrency = 16
+timeout_seconds = 120
 
 [studio]
 # Label Studio, as the host sees it (the scheduler uses CRYPTONLP_LABEL_STUDIO_URL instead).

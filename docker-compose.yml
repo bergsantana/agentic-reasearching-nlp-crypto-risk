@@ -319,6 +319,49 @@ services:
     profiles: ["gpu"]
     restart: unless-stopped
 
+  # Step 4: the labeling suggester (manual v1.1): Phi-4, 4-bit, answers the five tasks for each
+  # first-pass post, and Label Studio opens the post with those answers selected
+  # (`cryptonlp labeling suggest`). Not one of the compared models nor of their families. It
+  # needs most of the card: stop `semif` and `embed` first, and stop it before they start.
+  #   docker compose stop semif embed && docker compose --profile suggest up -d suggester
+  suggester:
+    image: vllm/vllm-openai:v0.33.0
+    command:
+      - RedHatAI/phi-4-quantized.w4a16
+      - --revision=e05cd2e17a849b824c85d6acdec3f62be9cd24c1
+      - --tokenizer-revision=e05cd2e17a849b824c85d6acdec3f62be9cd24c1
+      - --served-model-name=RedHatAI/phi-4-quantized.w4a16@e05cd2e17a849b824c85d6acdec3f62be9cd24c1
+      # The prompt is the manual's section 5 (about 2,000 tokens) plus one post.
+      - --max-model-len=6144
+      - --max-num-seqs=32
+      - --gpu-memory-utilization=${SUGGEST_GPU_MEMORY:-0.85}
+      - --enable-prefix-caching
+      - --generation-config=vllm
+      - --seed=0
+    environment:
+      HF_HOME: /hf
+    volumes:
+      - ${HOME}/.cache/huggingface:/hf
+    ipc: host
+    oom_score_adj: 800
+    ports:
+      - "127.0.0.1:${SUGGEST_PORT:-8003}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 60
+      start_period: 600s
+    profiles: ["suggest"]
+    restart: "no"
+
   # Step 6 bake-off: CryptoBERT, FinBERT and Wortega's OpenJev with transformers, from the
   # vLLM image (its PyTorch supports the Blackwell card). Run on demand, one model at a time,
   # with `semif` and `embed` stopped (GPU memory, and Docker's shared RAM cap: 4 Nov 2026 the
@@ -336,6 +379,8 @@ services:
       - ${HOME}/.cache/huggingface:/hf
       - ./scripts:/app/scripts:ro
       - ./config:/app/config:ro
+      # scripts/gpumeter.py is a link to this file
+      - ./src/cryptonlp/classify/gpumeter.py:/app/src/cryptonlp/classify/gpumeter.py:ro
       - ./data/bakeoff:/app/data/bakeoff
     ipc: host
     oom_score_adj: 800
@@ -349,12 +394,50 @@ services:
     profiles: ["bakeoff"]
     restart: "no"
 
+  # AutoTrust's JEV-9B (`autotrust-jev:9b`) through Ollama's /v1/systemone, which needs Ollama
+  # 0.35 or later. This machine's own Ollama is older and is left alone: this one runs in a
+  # container, on its own port and with its own model volume (about 11 GB for the 9B weights).
+  # Context is kept small (a post plus the rubric is about 1,500 tokens) so the 9B model fits
+  # the 16 GB card with room to spare. Like the vLLM servers it needs the GPU and Docker's shared
+  # RAM cap to itself: stop `semif`, `embed` and `suggester` first.
+  #   docker compose --profile ollama up -d ollama
+  #   docker compose exec ollama ollama pull autotrust-jev:9b
+  ollama:
+    image: ollama/ollama:0.40.21
+    environment:
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-4096}
+      # One request at a time: with 4 slots the 9B model took 18.8 GB (more than the card) and
+      # every request 50 to 80 s; with 1 it takes 11.9 GB (measured 9 Dec 2026).
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+      OLLAMA_KEEP_ALIVE: 30m
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11435}:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    ipc: host
+    oom_score_adj: 800
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    profiles: ["ollama"]
+    restart: "no"
+
 # The key never enters the repository. Create it once with `uv run cryptonlp keygen`.
 secrets:
   pseudonym_key:
     file: ${CRYPTONLP_PSEUDONYM_KEY_HOST_FILE:-${HOME}/.config/cryptonlp/pseudonym.key}
 
 volumes:
+  ollama-data:
   pgdata:
   grafana-data:
   prefect-data:

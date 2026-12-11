@@ -146,9 +146,11 @@ def draw_pass1(
     run_id: str,
     size: int | None = None,
     seed: int | None = None,
+    sources: Sequence[str] | None = None,
 ) -> Batch:
     """Draw a first-pass batch from the in-study posts received on ``day`` (UTC). A second
-    batch from the same day (a top-up) needs an explicit ``size``."""
+    batch from the same day (a top-up) needs an explicit ``size``. ``sources`` limits the draw
+    to some platforms (a platform top-up, manual v1.3); the default is all of them."""
     start, end = _day_bounds(day)
     if now < end + config.sample.settle:
         raise DrawError(
@@ -173,7 +175,7 @@ def draw_pass1(
               WHERE i.pass = %s AND i.source = p.source AND i.uri = p.uri
           )
         """,
-        (start, end, [s.value for s in config.sample.sources], PASS1),
+        (start, end, list(sources) if sources else [s.value for s in config.sample.sources], PASS1),
     ).fetchall()
     population = [
         Candidate(

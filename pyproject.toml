@@ -22,6 +22,7 @@ dependencies = [
     "pandas>=3.1.0",
     "scipy>=1.18.1",
     "mlflow-skinny>=3.17.2",
+    "scikit-learn>=1.10.0",
 ]
 
 [project.scripts]
@@ -60,7 +61,7 @@ plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "datasketch", "datasketch.*", "vaderSentiment", "vaderSentiment.*"]
+module = ["pyarrow", "pyarrow.*", "datasketch", "datasketch.*", "vaderSentiment", "vaderSentiment.*", "sklearn", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

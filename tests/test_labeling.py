@@ -73,7 +73,7 @@ def test_sample_is_reproducible_from_the_seed_and_shuffled() -> None:
 
 def test_config_loads_and_flags_candidates() -> None:
     config = load_labeling_config()
-    assert config.sample.batch_size == 500 and config.split.calibration == 500
+    assert config.sample.batch_size == 500 and config.split.calibration == 300
     assert config.is_candidate("Join our Telegram for the next 100x gem", [])
     assert config.is_candidate("plain words", ["evm:0xabc"])
     assert not config.is_candidate("Bitcoin closed the week higher", [])
@@ -351,6 +351,24 @@ def test_draw_waits_for_the_day_to_settle_and_records_strata(day: psycopg.Connec
     sample.draw_pass1(day, SMALL, DAY.date(), now=AFTER_DAY, run_id=RUN, size=30)
     with pytest.raises(sample.DrawError, match="fewer than"):
         sample.draw_pass1(day, SMALL, DAY.date(), now=AFTER_DAY, run_id=RUN, size=1)
+
+
+@pytest.mark.db
+def test_platform_top_up_draws_from_one_platform_and_records_its_strata(
+    day: psycopg.Connection,
+) -> None:
+    batch = sample.draw_pass1(
+        day, SMALL, DAY.date(), now=AFTER_DAY, run_id=RUN, seed=3, size=6, sources=["mastodon"]
+    )
+    assert batch.size == 6
+    assert set(batch.strata) == {"mastodon:candidate", "mastodon:other"}
+    platforms = {
+        r[0]
+        for r in day.execute(
+            "SELECT source FROM labeling.items WHERE batch_id = %s", (batch.batch_id,)
+        ).fetchall()
+    }
+    assert platforms == {"mastodon"}
 
 
 @pytest.mark.db

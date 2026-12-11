@@ -1,16 +1,16 @@
 # Labeling manual
 
-Version 1.0 · draft, not yet registered · Nov 3, 2026
+Version 1.1 · draft, not yet registered · Nov 17, 2026
 
 This manual says how the human-labeled set is drawn and labeled. It is registered in the pre-registration ledger before the first post is labeled, and it becomes Appendix A of the article. Any later change is registered as a new version, with the reason, before it is used.
 
 ## 1. Purpose
 
-The labeled set is the reference the classifiers are measured against. The first 500 posts (by time) calibrate the classifiers' probabilities, and the other 1,500 are the test set for the comparison of SemIf, OpenJev (Wortega), CryptoBERT, FinBERT and VADER, including hypothesis H4. The labels describe what a post's text says. They are not a judgment on whether the author is right.
+The labeled set is the reference the classifiers are measured against. The first 300 posts (by time) calibrate the classifiers' probabilities, and the rest are the test set for the comparison of SemIf, OpenJev (Wortega), CryptoBERT, FinBERT and VADER, including hypothesis H4. The labels describe what a post's text says. They are not a judgment on whether the author is right.
 
 ## 2. What you see and what you use
 
-You see the text of one post and nothing else: no platform, author, time, images, links, thread or model output. This is all a classifier sees, so the labels rest on the same information.
+You see the text of one post and, in the first pass, a model's suggested answers (section 3, item 4). Nothing else: no platform, author, time, images, links or thread. The text is all a classifier sees, so the labels rest on the same information.
 
 - Label from the text alone. Do not open links, and do not look up the post, its author, its replies or the price at the time.
 - You may look up what a name, ticker or slang term refers to, for example whether a name is a crypto project or an exchange.
@@ -21,11 +21,16 @@ You see the text of one post and nothing else: no platform, author, time, images
 1. **One batch a day.** Each day a batch of 500 posts is drawn from the previous UTC day (`cryptonlp labeling draw`) and appears as a new project in Label Studio. Label it that day, in the order shown.
 2. **Sessions.** Take a break at least every 45 minutes. Stop for the day if your attention drops; the rest of the batch can wait for the next session.
 3. **Answer every task.** For each post, answer the five tasks in order (section 5), then submit. The interface does not let you skip a task. If the post should not be labeled at all, use a problem flag instead (section 4).
-4. **No pre-filled answers.** The interface starts empty for every post, and you never see a model's labels while labeling.
+4. **Suggestions (first pass only).** Each post opens with a model's answers to the five tasks already selected. The model is Phi-4 (Microsoft), which is not one of the compared classifiers nor of their model families. Its instructions are section 5 of this manual, verbatim. Treat the suggestion as a draft to check, never as a default:
+   - Read the post first and decide each task under this manual, then compare with what is selected.
+   - Change every answer you would not have chosen yourself. Do not keep a suggestion because it is plausible.
+   - For topic and assets, check both ways: remove what does not apply, and add what is missing.
+   - Some posts open empty (the model's answer was not valid, or the post was labeled before suggestions began). Label them the same way.
+   - The problem flags and "Unsure" are never suggested: they are yours alone.
 5. **Corrections.** If you notice a mistake in a post you already submitted, open it and correct it. The last version counts, and every version is kept. Do not go back to change earlier posts because of a later post that seemed similar: correct only what the manual says is wrong.
 6. **Doubt.** When unsure, choose the best answer under this manual and tick "Unsure". Do not leave a task unanswered because of doubt.
 7. **Pull.** After each session, run `cryptonlp labeling pull`. Problems in the annotations (a missing answer, conflicting choices) are listed by `cryptonlp labeling status`.
-8. **Re-labeling, blind.** At least 14 days after the first pass, 200 posts are drawn again and appear in a separate project. Label them as if new. Do not open the first-pass projects, exports or this manual's examples to recall what you chose. Read the manual again before you start.
+8. **No re-labeling.** The first pass is not labeled a second time (version 1.4). There is no blind pass, so nothing else in this section changes.
 
 ## 4. Posts not to label
 
@@ -125,16 +130,22 @@ Which of the two study assets the post refers to. "Neither" goes alone.
 The settings are in `config/labeling.toml`, and every batch stores their SHA-256.
 
 - **Population.** In-study posts: English, not rule-flagged spam, not duplicates, collected live, from Bluesky and Mastodon.
-- **Daily batches.** One batch of 500 posts per UTC day, drawn after the day ends (with a 60-minute margin so every post is normalized), until 2,000 posts are labeled. The days are the time strata.
+- **Daily batches.** One batch of 500 posts per UTC day, drawn after the day ends (with a 60-minute margin so every post is normalized), until 1,000 posts are labeled. The days are the time strata.
 - **Strata within a day.** Per platform, two disjoint strata: scam or promotion candidates (a contract or wallet address, or a match on the candidate patterns in the settings) and all other posts. Candidates get 10% of the batch, or fewer if the day has fewer. The rest comes from the other posts. Both parts are split across platforms in proportion to the day's in-study volume. Within a stratum, posts are drawn by simple random sampling. The batch is shuffled before labeling, so the strata cannot be told apart.
 - **Weights.** Each batch records every stratum's population N and sample size n. Per-class measures use the sample as drawn. Measures that depend on prevalence (accuracy, calibration, Brier score) are also reported re-weighted by N/n.
-- **Top-ups.** Flagged posts (section 4) leave the set. If the usable total falls short of 2,000, a top-up batch of the missing size is drawn from the newest labeled day.
-- **Re-labeling.** 200 posts whose first label was last edited at least 14 days earlier, in proportion to platform, labeled blind (section 3, item 8). Agreement is Cohen's kappa per task. For topic and assets it is the kappa of each label as a yes/no decision, averaged over the labels, together with the share of posts with exactly the same set.
-- **Split.** By receive time: the 500 oldest usable posts are the calibration set, and the rest is the test set. The split is fixed once, by `cryptonlp labeling freeze`, and never changes. Prompts, rubrics and calibration may use only the calibration set.
+- **Top-ups.** Flagged posts (section 4) leave the set. If the usable total falls short of 1,000, a top-up batch of the missing size is drawn from the newest labeled day.
+- **Platform top-up.** A day's batch follows that day's platform mix. The batches drawn from days after Nov 3, 2026 came out Bluesky only (Mastodon had no data on Nov 16, because of the collection outage), which would leave 5 Mastodon posts in the test set. One extra batch of 100 posts from Mastodon only is therefore drawn from a later day (`cryptonlp labeling draw --source mastodon`). It records its strata like any batch, so estimates can be re-weighted, and it is labeled like the other first-pass batches, with suggestions. The labeled set becomes 1,100 posts: 300 calibration and 800 test.
+- **Re-labeling.** None (version 1.4). The annotator's agreement with itself is therefore not measured, and neither is how far the suggestions pulled the labels; the article reports both as limitations.
+- **Split.** By receive time: the 300 oldest usable posts are the calibration set, and the rest is the test set. The split is fixed once, by `cryptonlp labeling freeze`, and never changes. Prompts, rubrics and calibration may use only the calibration set.
+- **Suggestions.** First-pass posts are suggested from version 1.1 on; the 45 posts labeled under version 1.0 were not. Each suggestion is stored with the model version (model, revision and a hash of the prompt), and the labeled set records which suggestion each post started from. How far the suggestions pulled the labels is not measured, since there is no blind pass to compare with (version 1.4).
 - **Deletions.** A post deleted at the source leaves the set, its labels and its Label Studio task. Losses are reported.
 
 ## 8. Changes
 
 | Version | Date | Change |
 | --- | --- | --- |
-| 1.0 | ⟦date registered⟧ | First version |
+| 1.0 | Nov 4, 2026 | First version |
+| 1.1 | Nov 17, 2026 | First-pass posts open with a model's suggested answers (section 3, item 4; section 7, "Suggestions"). Reason: to make 2,000 posts feasible for one annotator; 45 were labeled from empty under version 1.0. The re-labeling stays blind, and the pull of the suggestions on the labels is measured and reported. |
+| 1.2 | Dec 9, 2026 | The labeled set is 1,000 posts, not 2,000: 300 calibration and 700 test (section 1, section 7), and the blind re-labeling is 100 posts, still 10% (section 3, item 8). Reason: what one annotator can label before the test is run; with 700 test posts the non-inferiority margin of H4 rises from 0.05 to 0.07 to keep its power (claims M24). The definitions in section 5 are unchanged, so labels made under version 1.1 stay valid. |
+| 1.3 | Dec 9, 2026 | Platform top-up (section 7): 100 Mastodon posts from a single later day, so the test set has Mastodon posts. Reason: the batches drawn so far left 5 Mastodon posts in the test set, and per-platform results need more. The definitions in section 5 are unchanged, so labels made under versions 1.1 and 1.2 stay valid. The labeled set becomes 1,100 posts: 300 calibration and 800 test. |
+| 1.4 | Dec 9, 2026 | The blind re-labeling is dropped (section 3, item 8; section 7, "Re-labeling" and "Suggestions"). Reason: the author chose to spend the labeling time on the first pass. The cost is that the annotator's agreement with itself and the pull of the suggestions on the labels cannot be measured. Everything else is unchanged: the labeled set was frozen on Dec 9, 2026 with 1,097 posts (300 calibration, 797 test). |

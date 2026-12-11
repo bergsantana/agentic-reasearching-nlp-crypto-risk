@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     # when it differs from config/labeling.toml (the scheduler reaches it inside Compose).
     label_studio_api_key: str = ""
     label_studio_url: str = ""
+    # The labeling suggester's vLLM server, when it differs from config/labeling.toml.
+    suggest_url: str = ""
     # Password of Label Studio's own database role (set by ``cryptonlp db init``).
     label_studio_db_password: str = "labelstudio"
     # Exports of the labeled set and agreement reports. They hold post URIs: git-ignored.
